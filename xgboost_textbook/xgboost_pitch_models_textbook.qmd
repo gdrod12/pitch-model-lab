@@ -1,0 +1,2241 @@
+---
+title: "XGBoost, From the Ground Up"
+subtitle: "Pitch outcome models and a pitch grade with 2025 Statcast"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    number-sections: true
+    code-overflow: wrap
+    embed-resources: true
+    theme: cosmo
+execute:
+  warning: false
+  message: false
+  cache: false
+---
+
+# How to use this book {.unnumbered}
+
+This is a working textbook. Every chapter is runnable R code against your own
+`statcast_2025.rds` (built by `statcast_pitch_quality_data.R`), with the
+explanations wrapped around it.
+
+**The goal.** By the end you will have built, tuned, evaluated, explained and
+combined five XGBoost models:
+
+| # | Model | Rows it learns from | Target | Type |
+|---|---|---|---|---|
+| 1 | Swing | every pitch | swing? | classification |
+| 1.5 | Called strike | pitches taken | called strike or ball? | classification |
+| 2 | Whiff | swings | whiff? | classification |
+| 3 | xwOBA on contact | balls in play | xwOBA | regression |
+| 4 | In play | contact (fouls + balls in play) | in play or foul? | classification |
+
+Model 4 is the one you didn't ask for: the pitch grade in the last chapter
+needs it, because a swing that makes contact can be a foul (good for the
+pitcher) or a ball in play (depends on xwOBA).
+
+Each model is built **twice**: once with *stuff only* (what the ball does) and
+once with *stuff + location + count* (what the ball does, where it went, and
+the situation). Comparing the two is how you learn what location adds.
+
+**How to read it.** Basics get a fast refresher (in a box like the one below)
+so you can skim them if you remember them and slow down if you don't. The
+advanced material is where the time goes.
+
+::: {.callout-note title="Refresher boxes"}
+Boxes like this recap fundamentals quickly. Skip them if you know the material.
+:::
+
+::: {.callout-tip title="Check yourself"}
+These end a chapter with a few questions. If you can answer them without
+scrolling up, move on.
+:::
+
+**How to run it: explore first, then go full.**
+
+1. **Don't click Render yet.** Rendering runs every chunk top to bottom in
+   one go. Instead, open the file in RStudio and run it **one chunk at a
+   time** with the green play button on each chunk (or Ctrl/Cmd + Shift +
+   Enter). Read the text, run the chunk, look at the output, move on. You can
+   stop whenever you like.
+2. **Start in `mode <- "explore"`** (the default, in the setup chunk). It uses
+   about one pitcher in five and small tuning budgets, so every chunk finishes
+   in seconds to a few minutes. Results are noisier than the real thing, but
+   every table and plot appears and you can see what each step does.
+3. **Watch the timings.** Every slow step prints how long it took, like
+   `[ch9_tuning] computed in 3.2 min (explore mode)`. That tells you what the
+   full run will cost before you commit: full mode is roughly 5–20× slower per
+   step (5× the data, more tuning candidates, a lower learning rate).
+4. **Then switch to `mode <- "full"`** and run it again, chunk by chunk or with
+   Render. Slow results are saved to `xgb_textbook_cache_full/` as they finish,
+   so if you stop partway (or R crashes), re-running picks up where it left
+   off. Once everything has run once, Render takes a few minutes.
+
+The two modes keep separate caches, so explore results never leak into the
+real ones. The slowest steps are tuning (Chapter 9) and the pitch grade's
+cross-fitting (Chapter 14).
+
+# Setup
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(xgboost)
+library(rpart)        # ships with R; used once, to build boosting by hand
+
+# This book uses the XGBoost 3.x R interface (xgb.params, evals = , ...).
+stopifnot(
+  "Needs xgboost 3.0 or newer: run install.packages('xgboost')" =
+    packageVersion("xgboost") >= "3.0.0"
+)
+
+# ---- Mode -------------------------------------------------------------------
+# "explore": about 1 in 5 pitchers and small tuning budgets. Every chunk runs
+#            in seconds to a few minutes, so you can step through the whole
+#            book and see every result before committing to the real run.
+# "full":    all pitchers, real tuning budgets. Hours the first time.
+mode <- "explore"
+
+settings <- list(
+  explore = list(pitcher_share = 0.2, tune_sample_n = 30000, tune_n_iter = 4,
+                 n_folds = 3, shap_sample_n = 1000, grade_method = "final",
+                 eta_final = 0.1, grade_min_pitches = 50),
+  full    = list(pitcher_share = 1, tune_sample_n = 150000, tune_n_iter = 20,
+                 n_folds = 5, shap_sample_n = 5000, grade_method = "cross_fit",
+                 eta_final = 0.05, grade_min_pitches = 100)
+)[[mode]]
+
+season        <- 2025
+data_file     <- paste0("statcast_", season, ".rds")
+n_threads     <- max(1L, parallel::detectCores() - 1L)
+
+pitcher_share <- settings$pitcher_share  # share of pitchers used in the whole book
+tune_sample_n <- settings$tune_sample_n  # rows per model used for tuning (more = slower)
+tune_n_iter   <- settings$tune_n_iter    # random-search candidates per model
+n_folds       <- settings$n_folds        # cross-validation folds
+shap_sample_n <- settings$shap_sample_n  # pitches to explain with SHAP
+grade_method  <- settings$grade_method   # "cross_fit" (honest, slow) or "final" (fast)
+eta_final     <- settings$eta_final      # learning rate for the final models
+grade_min_pitches <- settings$grade_min_pitches  # min pitches for a pitch type's grade
+
+# Each mode keeps its own cache, so explore results never mix with full ones
+cache_dir <- paste0("xgb_textbook_cache_", mode)
+rerun_all <- FALSE        # TRUE ignores the cache and recomputes everything
+dir.create(cache_dir, showWarnings = FALSE)
+
+theme_set(theme_minimal(base_size = 12))
+set.seed(2025)
+
+# ---- Helpers used throughout -------------------------------------------------
+
+# Run an expensive expression once, save it, and load it on later runs
+# and report how long it took, so you learn what each step costs
+cached <- function(name, expr) {
+  path <- file.path(cache_dir, paste0(name, ".rds"))
+  if (!rerun_all && file.exists(path)) {
+    message("[", name, "] loaded from cache")
+    return(readRDS(path))
+  }
+  start <- Sys.time()
+  out <- expr            # R evaluates `expr` only here, on first use
+  saveRDS(out, path)
+  message(sprintf("[%s] computed in %.1f min (%s mode)", name,
+                  as.numeric(difftime(Sys.time(), start, units = "mins")), mode))
+  out
+}
+
+# Metrics, written out so you can see exactly what they compute
+log_loss <- function(y, p, eps = 1e-15) {
+  p <- pmin(pmax(p, eps), 1 - eps)
+  -mean(y * log(p) + (1 - y) * log(1 - p))
+}
+brier <- function(y, p) mean((p - y)^2)
+auc <- function(y, p) {                       # Mann-Whitney form of the AUC
+  r  <- rank(p)
+  n1 <- sum(y == 1); n0 <- sum(y == 0)
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+rmse <- function(y, p) sqrt(mean((y - p)^2))
+mae  <- function(y, p) mean(abs(y - p))
+r2   <- function(y, p) 1 - sum((y - p)^2) / sum((y - mean(y))^2)
+```
+
+# The data and the questions
+
+## Loading and cleaning
+
+```{r}
+#| label: load-data
+raw <- readRDS(data_file)
+
+# Explore mode: keep a random subset of whole pitchers (never a subset of
+# pitches, which would break the by-pitcher structure everything relies on)
+if (pitcher_share < 1) {
+  set.seed(99)
+  keep_ids <- raw |> distinct(pitcher) |> slice_sample(prop = pitcher_share)
+  raw <- raw |> semi_join(keep_ids, by = "pitcher")
+}
+
+pitches <- raw |>
+  filter(
+    !str_detect(description, "bunt"),   # bunts aren't real swing decisions
+    description != "pitchout"
+  ) |>
+  mutate(
+    pitch_type     = factor(pitch_type),
+    # Horizontal location from the batter's point of view:
+    # positive = toward the batter (inside), negative = away (outside)
+    plate_x_batter = if_else(stand == "R", -plate_x, plate_x),
+    stand_R        = as.integer(stand == "R"),
+    same_hand      = as.integer(stand == p_throws),
+    # Targets as 0/1 integers (XGBoost labels must be numeric)
+    swing          = as.integer(swing),
+    whiff          = as.integer(whiff),
+    called_strike  = as.integer(called_strike),
+    in_play        = as.integer(in_play),
+    contact        = as.integer(swing == 1 & whiff == 0),
+    xwoba          = estimated_woba_using_speedangle
+  )
+
+glimpse(pitches)
+```
+
+## The five models, defined precisely
+
+A model is defined by three things: **which rows** it learns from, **what it
+predicts**, and **which loss** it minimizes. Getting the rows wrong is the most
+common silent bug in this kind of work (e.g. training the whiff model on all
+pitches instead of swings), so they live in one function used everywhere.
+
+```{r}
+#| label: model-specs
+model_specs <- tribble(
+  ~model,          ~label,          ~objective,          ~eval_metric, ~question,
+  "swing",         "swing",         "binary:logistic",   "logloss",    "P(swing)",
+  "called_strike", "called_strike", "binary:logistic",   "logloss",    "P(called strike | take)",
+  "whiff",         "whiff",         "binary:logistic",   "logloss",    "P(whiff | swing)",
+  "in_play",       "in_play",       "binary:logistic",   "logloss",    "P(in play | contact)",
+  "xwoba",         "xwoba",         "reg:squarederror",  "rmse",       "E[xwOBA | in play]"
+)
+spec_of <- function(m) model_specs[model_specs$model == m, ]
+
+# Which rows each model learns from
+model_rows <- function(df, m) {
+  switch(m,
+    swing         = df,
+    called_strike = filter(df, swing == 0,
+                           description %in% c("called_strike", "ball", "blocked_ball")),
+    whiff         = filter(df, swing == 1),
+    in_play       = filter(df, contact == 1),
+    xwoba         = filter(df, in_play == 1, !is.na(xwoba))
+  )
+}
+```
+
+::: {.callout-note title="Refresher: why chain conditional models?"}
+You could predict "what happens on this pitch" with one multi-class model.
+Splitting it into a chain (swing → whiff → contact → in play → quality) gives
+each model a cleaner, more learnable question, lets each use the right rows
+and loss, and makes the final probabilities easy to recombine with run values.
+The chain multiplies back together exactly:
+P(whiff) = P(swing) × P(whiff | swing).
+:::
+
+## Two feature sets
+
+```{r}
+#| label: features
+stuff_features <- c(
+  "pitch_type",                                   # categorical
+  "release_speed", "ivb", "hb", "release_spin_rate", "spin_axis",
+  "spin_per_mph", "release_pos_x", "release_pos_z", "release_extension",
+  "arm_angle", "vaa", "haa",
+  "velo_diff", "hb_diff", "ivb_diff", "axis_diff"  # vs. primary fastball
+)
+
+location_count_features <- c(
+  "plate_x_batter", "plate_z", "plate_z_norm",    # where it crossed
+  "balls", "strikes",                             # the count
+  "stand_R", "same_hand"                          # batter side, platoon
+)
+
+feature_sets <- list(
+  stuff = stuff_features,
+  full  = c(stuff_features, location_count_features)
+)
+```
+
+Two judgment calls worth knowing about:
+
+- **`vaa` is partly location.** A pitch up in the zone arrives flatter. Keeping
+  raw VAA in the stuff set lets a little location leak in. Most public Stuff
+  models accept this; a stricter version would use location-adjusted VAA.
+- **`pitch_type` is a label, not physics.** The classifier that assigns it looks
+  at the same physics, so the model could learn it anyway. It's included
+  because it helps the trees separate pitch families quickly, and because it's
+  a chance to use XGBoost's native categorical support.
+
+## Train, validation and test, split by pitcher
+
+```{r}
+#| label: split
+# Same 20% test pitchers as the data script (same seed, same procedure)
+set.seed(42)
+test_pitchers <- raw |> distinct(pitcher) |> slice_sample(prop = 0.2)
+
+# Of the remaining pitchers, hold out 15% as a validation set for early stopping
+set.seed(43)
+train_ids   <- setdiff(unique(raw$pitcher), test_pitchers$pitcher)
+valid_ids   <- sample(train_ids, round(0.15 * length(train_ids)))
+
+pitches <- pitches |>
+  mutate(split = case_when(
+    pitcher %in% test_pitchers$pitcher ~ "test",
+    pitcher %in% valid_ids             ~ "valid",
+    TRUE                               ~ "fit"
+  ))
+
+train       <- filter(pitches, split != "test")   # fit + valid
+train_fit   <- filter(pitches, split == "fit")
+train_valid <- filter(pitches, split == "valid")
+test        <- filter(pitches, split == "test")
+
+count(pitches, split)
+```
+
+::: {.callout-note title="Refresher: three sets, three jobs"}
+- **Training (fit)** data is what the model learns from.
+- **Validation** data is what *you* use to make choices: when to stop adding
+  trees, which hyperparameters win. Because you choose based on it, it is no
+  longer an honest estimate of performance.
+- **Test** data is touched once, at the end, to report how good the final
+  model really is.
+
+Splitting **by pitcher** matters here. A pitcher's pitches are not independent:
+his stuff features nearly identify him, and his outcomes share his deception,
+command and so on. If his pitches are in both training and test, the model can
+memorize *him* and the test score flatters you. Chapter 8 measures exactly how
+much.
+:::
+
+## How much data each model gets
+
+```{r}
+#| label: rows-per-model
+model_specs |>
+  mutate(
+    train_rows = map_int(model, \(m) nrow(model_rows(train, m))),
+    test_rows  = map_int(model, \(m) nrow(model_rows(test, m))),
+    base_rate  = map_dbl(model, \(m) mean(model_rows(train, m)[[spec_of(m)$label]]))
+  ) |>
+  select(model, question, train_rows, test_rows, base_rate)
+```
+
+The **base rate** is the score to beat: a model that always predicts the base
+rate has learned nothing. Every metric later is compared against it.
+
+# Refresher: from regression to XGBoost
+
+This chapter compresses everything you need to know *before* XGBoost into a
+few pages, then builds boosting by hand so the algorithm stops being a black
+box.
+
+## Loss functions
+
+A model is a function $f(x)$ chosen to make a **loss** small on average.
+
+- **Regression (xwOBA):** squared error, $L = (y - \hat y)^2$. Minimized by
+  predicting the conditional mean.
+- **Classification (swing, whiff, ...):** log loss,
+  $L = -[y \log p + (1-y)\log(1-p)]$. Minimized by predicting the true
+  probability, which is why log loss produces *calibrated* probabilities and
+  accuracy does not.
+
+For classification, XGBoost (like logistic regression) works in **log-odds**:
+the model outputs a *margin* $F(x)$ and the probability is
+$p = 1/(1 + e^{-F(x)})$. Everything additive (trees, SHAP values) lives on the
+log-odds scale.
+
+## Overfitting, bias and variance
+
+A flexible model can fit noise. Training loss always goes down as you add
+complexity; validation loss goes down, bottoms out, then rises. That bottom is
+the model you want. Every XGBoost hyperparameter is a dial between
+**underfitting** (too simple, high bias) and **overfitting** (too flexible,
+high variance).
+
+## Decision trees
+
+A tree splits the data on one feature at a time ("plate_z < 1.6?"), choosing
+each split to reduce loss the most, and predicts a constant in each leaf.
+Trees handle nonlinearity and interactions automatically and don't care about
+feature scale, but a single tree is either too simple (shallow) or wildly
+overfit (deep).
+
+## Ensembles: bagging vs. boosting
+
+- **Bagging / random forests:** grow many deep trees on bootstrap samples, in
+  parallel, and average them. Averaging cancels variance.
+- **Boosting:** grow many *shallow* trees **in sequence**, each one fixing the
+  mistakes of the ensemble so far. Adding up many small corrections reduces
+  bias.
+
+## Gradient boosting, precisely
+
+Start from a constant $F_0$ (the base rate's log-odds). At each round $m$:
+
+1. For every row, compute the **gradient** $g_i$ and **hessian** $h_i$ of the
+   loss with respect to the current prediction. For log loss,
+   $g_i = p_i - y_i$ and $h_i = p_i(1 - p_i)$. The gradient says which
+   direction each prediction should move; the hessian says how confident that
+   step is.
+2. Fit a small tree to point in the direction of $-g$.
+3. Add it, shrunk by the learning rate $\eta$:
+   $F_m(x) = F_{m-1}(x) + \eta \, f_m(x)$.
+
+## What XGBoost adds
+
+XGBoost is gradient boosting with three important upgrades:
+
+**A regularized objective.** Each tree is penalized for its size and its leaf
+values:
+$$\text{Obj} = \sum_i L(y_i, \hat y_i) + \sum_{\text{trees}} \left(\gamma T + \tfrac{1}{2}\lambda \sum_{j} w_j^2 + \alpha \sum_j |w_j| \right)$$
+where $T$ is the number of leaves and $w_j$ the leaf values.
+
+**Newton steps.** Using a second-order Taylor expansion of the loss, the best
+value for leaf $j$ (with $G_j$, $H_j$ the sums of gradients and hessians of the
+rows in it) has a closed form:
+$$w_j^* = -\frac{G_j}{H_j + \lambda}$$
+and a candidate split is scored by its **gain**:
+$$\text{Gain} = \tfrac{1}{2}\left[\frac{G_L^2}{H_L+\lambda} + \frac{G_R^2}{H_R+\lambda} - \frac{(G_L+G_R)^2}{H_L+H_R+\lambda}\right] - \gamma$$
+A split is only made if gain is positive. This one formula explains half the
+hyperparameters: `lambda` shrinks leaf values, `gamma` is the minimum gain to
+split, and `min_child_weight` is the minimum $H$ (sum of hessians) allowed in
+a leaf.
+
+**Engineering.** Histogram-based split finding (features bucketed into
+`max_bin` bins), a learned default direction for missing values, native
+categorical splits, multithreading and GPU support.
+
+## Boosting by hand
+
+To make this concrete, here is a swing-probability model using **only
+`plate_z`**, boosted by hand with depth-2 trees from `rpart`. Fitting a
+regression tree to $-g/h$ with weights $h$ makes each leaf equal to
+$-G/H$, which is exactly XGBoost's Newton leaf value with $\lambda = 0$.
+
+```{r}
+#| label: boost-by-hand
+toy <- train_fit |>
+  filter(between(plate_z, 0, 5)) |>
+  slice_sample(n = 20000) |>
+  select(plate_z, swing)
+
+eta    <- 0.3
+margin <- rep(qlogis(mean(toy$swing)), nrow(toy))      # F_0 = base log-odds
+grid   <- tibble(plate_z = seq(0, 5, by = 0.02))
+grid_margin <- rep(margin[1], nrow(grid))
+snapshots <- list()
+
+for (m in 1:50) {
+  p <- plogis(margin)
+  g <- p - toy$swing                 # gradient of log loss
+  h <- p * (1 - p)                   # hessian of log loss
+  toy$target <- -g / h
+
+  tree <- rpart(target ~ plate_z, data = toy, weights = h,
+                control = rpart.control(maxdepth = 2, cp = 0, minbucket = 200))
+
+  margin      <- margin      + eta * predict(tree, toy)
+  grid_margin <- grid_margin + eta * predict(tree, grid)
+
+  if (m %in% c(1, 3, 10, 50)) {
+    snapshots[[length(snapshots) + 1]] <-
+      grid |> mutate(round = m, p = plogis(grid_margin))
+  }
+}
+
+observed <- toy |>
+  mutate(bin = cut_width(plate_z, 0.2)) |>
+  summarise(plate_z = mean(plate_z), p = mean(swing), .by = bin)
+
+bind_rows(snapshots) |>
+  ggplot(aes(plate_z, p)) +
+  geom_point(data = observed, colour = "grey60") +
+  geom_line(aes(colour = factor(round)), linewidth = 1) +
+  labs(x = "plate_z (ft)", y = "P(swing)", colour = "Round",
+       title = "Boosting by hand: each round adds a small correction",
+       subtitle = "Grey points: observed swing rate. Lines: model after 1, 3, 10, 50 rounds")
+```
+
+After one round the model is a crude step function; by round 50 it traces the
+real curve (batters swing at pitches in the zone, not at their shoelaces).
+Now the same thing with XGBoost:
+
+```{r}
+#| label: boost-by-xgboost
+d_toy <- xgb.DMatrix(as.matrix(toy["plate_z"]), label = toy$swing, nthread = n_threads)
+
+m_toy <- xgb.train(
+  params  = xgb.params(objective = "binary:logistic", eta = 0.3, max_depth = 2,
+                       lambda = 0, min_child_weight = 0, nthread = n_threads),
+  data    = d_toy,
+  nrounds = 50,
+  verbose = 0
+)
+
+grid |>
+  mutate(by_hand = plogis(grid_margin),
+         xgboost = predict(m_toy, as.matrix(grid))) |>
+  pivot_longer(-plate_z, names_to = "model", values_to = "p") |>
+  ggplot(aes(plate_z, p, colour = model)) +
+  geom_line(linewidth = 1) +
+  labs(x = "plate_z (ft)", y = "P(swing)", colour = NULL,
+       title = "Hand-built boosting vs. XGBoost, same settings")
+```
+
+The curves nearly coincide. Small differences come from how `rpart` and
+XGBoost search splits (exact vs. histogram) and their minimum leaf sizes.
+**That loop is XGBoost.** Everything else in this book is controlling it.
+
+::: {.callout-tip title="Check yourself"}
+1. For log loss, what are the gradient and hessian of a row with $y=1$ and current $p=0.2$?
+2. Why does a larger `lambda` shrink leaf values toward zero?
+3. Why does boosting use shallow trees while random forests use deep ones?
+:::
+
+# A baseline to beat: logistic regression
+
+Never trust a fancy model you haven't compared to a simple one. Logistic
+regression needs complete data, so missing values are filled with training
+medians first (XGBoost won't need this).
+
+There's a second thing a GLM can't do: predict for a **category it never saw
+in training**. Rare pitch types (a screwball thrown by one test pitcher, say)
+crash `predict()` with "factor has new levels". So the GLM uses the broad
+`pitch_group` (fastball / breaking / offspeed), which always appears in
+training, instead of `pitch_type`. XGBoost has no such problem: at each
+categorical split, a category it never saw in training just goes down one of
+the two branches, so prediction always works.
+
+```{r}
+#| label: glm-baseline
+impute_medians <- function(df, feats, ref) {
+  for (f in feats) {
+    if (is.numeric(df[[f]])) {
+      df[[f]][is.na(df[[f]])] <- median(ref[[f]], na.rm = TRUE)
+    }
+  }
+  df
+}
+
+glm_feats <- c(setdiff(feature_sets$full, "pitch_type"), "pitch_group")
+glm_fit  <- impute_medians(model_rows(train, "swing"), glm_feats, train)
+glm_test <- impute_medians(model_rows(test,  "swing"), glm_feats, train)
+feats    <- glm_feats
+
+# 1. Every feature as a straight line
+glm_linear <- glm(reformulate(feats, "swing"), family = binomial, data = glm_fit)
+
+# 2. Same, plus a hand-made curve for location (the strike zone is a box,
+#    so swing probability rises then falls in both directions)
+glm_curved <- glm(
+  reformulate(c(feats, "I(plate_x_batter^2)", "I(plate_z_norm^2)",
+                "plate_z_norm:strikes"), "swing"),
+  family = binomial, data = glm_fit
+)
+
+glm_results <- tibble(
+  model = c("Base rate only", "Logistic, linear", "Logistic, + location curves"),
+  p = list(rep(mean(glm_fit$swing), nrow(glm_test)),
+           predict(glm_linear, glm_test, type = "response"),
+           predict(glm_curved, glm_test, type = "response"))
+) |>
+  mutate(log_loss = map_dbl(p, \(x) log_loss(glm_test$swing, x)),
+         auc      = map_dbl(p, \(x) auc(glm_test$swing, x))) |>
+  select(-p)
+
+glm_results
+```
+
+Notice how much the hand-made location curves help. A linear model only knows
+what you tell it; you have to *engineer* the shape of the zone. Gradient
+boosting learns that shape (and the interactions you didn't think of) on its
+own. That is the whole value proposition, and the number to beat.
+
+# Getting data into XGBoost
+
+## The `xgb.DMatrix`
+
+XGBoost trains on its own data container, the `xgb.DMatrix`. It stores the
+features in an optimized (and, after the first training call, histogram-binned)
+form plus "info" fields like the label and weights.
+
+```{r}
+#| label: make-dmatrix
+make_dmatrix <- function(df, feats, label = NULL, weight = NULL) {
+  x <- as.data.frame(df[, feats])
+  xgb.DMatrix(
+    x,
+    label   = if (!is.null(label)) as.numeric(df[[label]]),
+    weight  = weight,
+    nthread = n_threads
+  )
+}
+
+d_example <- make_dmatrix(model_rows(train_fit, "swing"), feature_sets$full, "swing")
+d_example
+dim(d_example)
+head(colnames(d_example))
+head(getinfo(d_example, "label"))
+```
+
+## What XGBoost needs from you (and what it doesn't)
+
+- **Numeric labels.** 0/1 for `binary:logistic`, any number for regression.
+- **No scaling.** Trees split on thresholds, so standardizing features changes
+  nothing.
+- **No imputation.** `NA` is fine. At every split XGBoost learns a *default
+  direction* for missing values, choosing whichever side lowers the loss.
+  That beats median imputation: "spin is missing" can itself carry
+  information.
+- **Categorical features.** A `factor` column in a data frame is treated as
+  categorical automatically (with the default `tree_method = "hist"`). XGBoost
+  can split a category set into two groups directly, which is often better
+  than one-hot encoding. Two cautions: factor **levels must match** between
+  training and prediction (that's why `pitch_type` was made a factor once, on
+  the full data), and factor levels are not saved with the model file.
+- **Weights.** `weight =` makes some rows count more in the loss (Chapter 13).
+- **Base margin.** `base_margin =` gives every row a starting log-odds instead
+  of the global average, e.g. to boost *on top of* another model's
+  prediction. You won't need it here, but it is how "stacking" is done.
+
+::: {.callout-note title="The other interface: `xgboost()`"}
+XGBoost 3.x also has a high-level `xgboost(x, y, ...)` function that takes
+data frames and factors directly and feels like a typical R modeling function.
+This book uses `xgb.train()` because only it supports validation sets,
+custom objectives, callbacks and the rest of the advanced features.
+
+```{r}
+#| eval: false
+# For reference only
+m <- xgboost(x = df[, feats], y = factor(df$swing), nrounds = 100, max_depth = 4)
+predict(m, df[, feats])     # returns probabilities for a factor target
+```
+:::
+
+# Your first XGBoost model
+
+The running example for the next few chapters is the **swing model with full
+features**.
+
+```{r}
+#| label: first-model
+d_fit   <- make_dmatrix(model_rows(train_fit,   "swing"), feature_sets$full, "swing")
+d_valid <- make_dmatrix(model_rows(train_valid, "swing"), feature_sets$full, "swing")
+
+params_first <- xgb.params(
+  objective   = "binary:logistic",
+  eval_metric = c("auc", "logloss"),   # the LAST metric drives early stopping
+  nthread     = n_threads,
+  seed        = 1
+)                                      # everything else at defaults
+
+m_first <- cached("ch6_first_model", xgb.train(
+  params  = params_first,
+  data    = d_fit,
+  nrounds = 2000,
+  evals   = list(train = d_fit, valid = d_valid),  # the LAST set drives early stopping
+  early_stopping_rounds = 50,
+  verbose = 0
+))
+
+m_first
+```
+
+## Reading the learning curve
+
+`evals` makes XGBoost score every data set after every round. The log is kept
+on the model:
+
+```{r}
+#| label: learning-curve
+first_log  <- attributes(m_first)$evaluation_log
+first_best <- attributes(m_first)$early_stop$best_iteration
+
+as_tibble(first_log) |>
+  select(iter, ends_with("logloss")) |>
+  pivot_longer(-iter, names_to = "set", values_to = "logloss") |>
+  ggplot(aes(iter, logloss, colour = set)) +
+  geom_line(linewidth = 0.8) +
+  geom_vline(xintercept = first_best, linetype = "dashed") +
+  labs(x = "Boosting round", y = "Log loss", colour = NULL,
+       title = "Training loss keeps falling; validation loss levels off",
+       subtitle = paste("Dashed line: best iteration =", first_best))
+```
+
+Training loss falls forever because each tree fits the training data a little
+more. Validation loss is the honest one. **Early stopping** watched it and
+stopped 50 rounds after it last improved.
+
+## Predicting
+
+```{r}
+#| label: predicting
+p_valid <- predict(m_first, d_valid)              # stops at best iteration
+p_early <- predict(m_first, d_valid, iterationrange = c(1, 10))  # first 10 trees
+p_all   <- predict(m_first, d_valid, iterationrange = "all")     # every tree built
+
+y_valid <- getinfo(d_valid, "label")
+tibble(
+  trees    = c("first 10", paste("best", first_best), "all (overfit)"),
+  log_loss = c(log_loss(y_valid, p_early), log_loss(y_valid, p_valid),
+               log_loss(y_valid, p_all))
+)
+```
+
+Three facts to remember:
+
+- `predict()` **automatically stops at the best iteration** when the model was
+  trained with early stopping. Use `iterationrange = "all"` to override.
+- Output is a **probability** for `binary:logistic`. Ask for
+  `outputmargin = TRUE` to get log-odds.
+- `attributes(model)$early_stop$best_iteration` is **1-based** (R style).
+  `xgb.attr(model, "best_iteration")` is the C library's **0-based** version.
+  Mixing them up is an off-by-one waiting to happen.
+
+## Already better than the baseline?
+
+```{r}
+#| label: first-vs-glm
+d_test_swing <- make_dmatrix(model_rows(test, "swing"), feature_sets$full, "swing")
+y_test_swing <- getinfo(d_test_swing, "label")
+p_test_first <- predict(m_first, d_test_swing)
+
+bind_rows(
+  glm_results,
+  tibble(model = "XGBoost, all defaults",
+         log_loss = log_loss(y_test_swing, p_test_first),
+         auc = auc(y_test_swing, p_test_first))
+)
+```
+
+# Every parameter, and what it does
+
+The parameters fall into a handful of families. You will rarely tune more than
+eight of them, but you should know what all of them do.
+
+## The complete map
+
+**Learning schedule**
+
+| Parameter | Default | What it does |
+|---|---|---|
+| `eta` (`learning_rate`) | 0.3 | Shrinks each tree's contribution. Lower = more trees needed, usually slightly better. |
+| `nrounds` (argument) | — | Maximum number of trees. Let early stopping choose. |
+| `early_stopping_rounds` (argument) | none | Stop after this many rounds without validation improvement. |
+
+**Tree shape and size**
+
+| Parameter | Default | What it does |
+|---|---|---|
+| `max_depth` | 6 | Maximum depth. Depth *d* allows interactions among up to *d* features. The single most important complexity dial. |
+| `min_child_weight` | 1 | Minimum sum of hessians in a leaf. For log loss, $h = p(1-p) \le 0.25$, so this is roughly "minimum effective rows". Raise it to stop leaves fitting tiny groups. |
+| `gamma` (`min_split_loss`) | 0 | Minimum gain needed to make a split. Prunes weak splits. Scale depends on the loss and data size. |
+| `max_leaves` | 0 (no limit) | Cap on leaves per tree. Mainly used with `grow_policy = "lossguide"`. |
+| `grow_policy` | `"depthwise"` | `"depthwise"` grows level by level (balanced trees); `"lossguide"` always splits the best leaf next (LightGBM style, deeper and uneven). |
+| `max_delta_step` | 0 | Caps each leaf's step size. Occasionally helps very imbalanced logistic problems. |
+
+**Randomness (variance reduction)**
+
+| Parameter | Default | What it does |
+|---|---|---|
+| `subsample` | 1 | Fraction of rows sampled for each tree. 0.5–0.9 often helps. |
+| `sampling_method` | `"uniform"` | `"gradient_based"` (GPU only) samples rows with large gradients more often. |
+| `colsample_bytree` | 1 | Fraction of features available to each tree. |
+| `colsample_bylevel` | 1 | ...re-sampled at each depth level. |
+| `colsample_bynode` | 1 | ...re-sampled at each split (random-forest style). The three multiply. |
+
+**Regularization**
+
+| Parameter | Default | What it does |
+|---|---|---|
+| `lambda` (`reg_lambda`) | 1 | L2 penalty on leaf values (the $\lambda$ in $-G/(H+\lambda)$). |
+| `alpha` (`reg_alpha`) | 0 | L1 penalty on leaf values; can set small leaves to exactly zero. |
+
+**Algorithm and hardware**
+
+| Parameter | Default | What it does |
+|---|---|---|
+| `tree_method` | `"hist"` | `"hist"` (fast, histogram bins), `"approx"`, `"exact"` (slow, small data only). |
+| `max_bin` | 256 | Histogram bins per feature. More = finer splits, slower. |
+| `device` | `"cpu"` | `"cuda"` to train on an NVIDIA GPU. |
+| `nthread` | all cores | Threads. |
+| `seed` | random | Makes subsampling reproducible. |
+
+**Task**
+
+| Parameter | Default | What it does |
+|---|---|---|
+| `objective` | `"reg:squarederror"` | The loss. Here: `binary:logistic`, `reg:squarederror`. Also `reg:pseudohubererror`, `reg:absoluteerror`, `reg:quantileerror`, `reg:tweedie`, `count:poisson`, `multi:softprob`, `rank:ndcg`, `survival:aft`, and more. |
+| `eval_metric` | from objective | What to print and early-stop on: `logloss`, `auc`, `aucpr`, `error`, `rmse`, `mae`, ... |
+| `base_score` | estimated | The starting prediction. Estimated from the data by default. |
+| `scale_pos_weight` | 1 | Up-weights the positive class. Raises recall but **breaks probability calibration** (Chapter 11). |
+
+**Categorical features**
+
+| Parameter | Default | What it does |
+|---|---|---|
+| `max_cat_to_onehot` | 4 | Categories with fewer levels than this use one-vs-rest splits; more use partition splits. |
+| `max_cat_threshold` | 64 | Max categories on one side of a partition split; limits overfitting on high-cardinality features. |
+
+**Constraints** (Chapter 13)
+
+| Parameter | What it does |
+|---|---|
+| `monotone_constraints` | Force predictions to only rise (+1) or only fall (−1) with a feature. |
+| `interaction_constraints` | Only let listed groups of features interact within a tree. |
+
+**Other boosters** (Chapter 13)
+
+| Parameter | What it does |
+|---|---|
+| `booster = "dart"` | Randomly drops trees during training (`rate_drop`, `skip_drop`, `sample_type`, `normalize_type`, `one_drop`). |
+| `booster = "gblinear"` | Boosts a linear model instead of trees (`feature_selector`, `top_k`). |
+| `num_parallel_tree` | Grow several trees per round; with `nrounds = 1` this *is* a random forest. |
+
+## Watching the dials move
+
+Theory is cheap; let's turn the important dials one at a time on a sample of
+the swing data and watch the validation curve.
+
+```{r}
+#| label: dial-experiments
+dial_fit   <- model_rows(train_fit, "swing") |> slice_sample(n = min(150000, nrow(model_rows(train_fit, "swing"))))
+d_dial     <- make_dmatrix(dial_fit, feature_sets$full, "swing")
+d_dial_val <- make_dmatrix(model_rows(train_valid, "swing"), feature_sets$full, "swing")
+
+quick_fit <- function(..., nrounds = 3000) {
+  defaults <- list(objective = "binary:logistic", eval_metric = "logloss",
+                   nthread = n_threads, seed = 1, eta = 0.1)
+  m <- xgb.train(
+    params = modifyList(defaults, list(...)),   # the dial being tested overrides the default
+    data = d_dial, nrounds = nrounds,
+    evals = list(train = d_dial, valid = d_dial_val),
+    early_stopping_rounds = 50, verbose = 0
+  )
+  log <- as_tibble(attributes(m)$evaluation_log)
+  list(log = log,
+       best_iter = attributes(m)$early_stop$best_iteration,
+       best_valid = min(log$valid_logloss),
+       train_at_best = log$train_logloss[attributes(m)$early_stop$best_iteration])
+}
+
+dial_grid <- tribble(
+  ~dial,               ~value,
+  "max_depth",         2, "max_depth", 4, "max_depth", 6, "max_depth", 8, "max_depth", 12,
+  "min_child_weight",  1, "min_child_weight", 20, "min_child_weight", 200, "min_child_weight", 1000,
+  "subsample",         0.5, "subsample", 0.8, "subsample", 1,
+  "colsample_bytree",  0.3, "colsample_bytree", 0.7, "colsample_bytree", 1,
+  "lambda",            0, "lambda", 1, "lambda", 10, "lambda", 100,
+  "eta",               0.3, "eta", 0.1, "eta", 0.03
+)
+
+dial_results <- cached("ch7_dials", dial_grid |>
+  mutate(res = map2(dial, value, \(d, v) do.call(quick_fit, setNames(list(v), d)))) |>
+  mutate(best_iter     = map_int(res, "best_iter"),
+         best_valid    = map_dbl(res, "best_valid"),
+         train_at_best = map_dbl(res, "train_at_best")))
+
+dial_results |>
+  mutate(gap = best_valid - train_at_best) |>
+  select(dial, value, best_iter, train_at_best, best_valid, gap)
+```
+
+```{r}
+#| label: dial-plot
+#| fig-height: 7
+dial_results |>
+  mutate(log = map(res, "log"), value = factor(value)) |>
+  select(dial, value, log) |>
+  unnest(log) |>
+  ggplot(aes(iter, valid_logloss, colour = value)) +
+  geom_line() +
+  facet_wrap(~ dial, scales = "free") +
+  labs(x = "Boosting round", y = "Validation log loss", colour = "Value",
+       title = "One dial at a time (others at defaults, eta = 0.1)")
+```
+
+What to look for:
+
+- **`max_depth`**: shallow trees need many rounds and may plateau higher; very
+  deep trees overfit fast (validation turns up early) and the train/valid
+  **gap** balloons.
+- **`min_child_weight`** and **`lambda`**: big values slow learning and close
+  the gap; too big and the model underfits.
+- **`subsample` / `colsample_bytree`**: usually a small free improvement.
+- **`eta`**: lower rates take far more rounds to reach a slightly better
+  minimum. This is why tuning uses a high `eta` and the final fit a low one.
+
+# Cross-validation done right
+
+One validation set gives one noisy number. **Cross-validation** rotates: split
+the training data into *k* folds, train on *k − 1*, score the held-out fold,
+repeat, and average. `xgb.cv()` does this, with early stopping on the average.
+
+## The leakage experiment
+
+`xgb.cv()` splits folds **randomly by row** unless you give it folds. Here is
+what that costs, measured on the stuff-only whiff model, where pitcher
+identity leaks the most (his stuff features nearly fingerprint him).
+
+```{r}
+#| label: cv-leakage
+pitcher_folds <- function(pitcher_ids, k = n_folds) {
+  ids    <- unique(pitcher_ids)
+  fold_of_id <- sample(rep_len(seq_len(k), length(ids)))
+  fold   <- fold_of_id[match(pitcher_ids, ids)]
+  lapply(seq_len(k), \(i) which(fold == i))     # list of test-fold row indices
+}
+
+leak_df <- model_rows(train, "whiff") |>
+  slice_sample(n = min(tune_sample_n, nrow(model_rows(train, "whiff"))))
+d_leak  <- make_dmatrix(leak_df, feature_sets$stuff, "whiff")
+leak_params <- list(objective = "binary:logistic", eval_metric = "logloss",
+                    nthread = n_threads, seed = 1, eta = 0.1, max_depth = 8,
+                    min_child_weight = 1)
+
+leakage <- cached("ch8_leakage", {
+  set.seed(1)
+  cv_random <- xgb.cv(params = leak_params, data = d_leak, nrounds = 2000,
+                      nfold = n_folds, early_stopping_rounds = 30, verbose = 0)
+  cv_pitcher <- xgb.cv(params = leak_params, data = d_leak, nrounds = 2000,
+                       folds = pitcher_folds(leak_df$pitcher),
+                       early_stopping_rounds = 30, verbose = 0)
+
+  # The truth: train on all of it, score brand-new pitchers
+  m_truth <- xgb.train(params = leak_params, data = d_leak,
+                       nrounds = cv_pitcher$early_stop$best_iteration, verbose = 0)
+  test_whiff <- model_rows(test, "whiff")
+  p_truth <- predict(m_truth, make_dmatrix(test_whiff, feature_sets$stuff))
+
+  best_of <- function(cv) {
+    log <- as.data.frame(cv$evaluation_log)
+    log$test_logloss_mean[log$iter == cv$early_stop$best_iteration]
+  }
+  tibble(
+    method   = c("Random folds (rows)", "Folds by pitcher", "True test (new pitchers)"),
+    log_loss = c(best_of(cv_random), best_of(cv_pitcher),
+                 log_loss(test_whiff$whiff, p_truth)),
+    rounds   = c(cv_random$early_stop$best_iteration,
+                 cv_pitcher$early_stop$best_iteration, NA)
+  )
+})
+
+leakage
+```
+
+Random folds report a better score than the model achieves on new pitchers,
+and they also pick **more rounds**, because extra trees keep helping on
+pitchers the model has already seen. Pitcher folds land close to the truth.
+**Every cross-validation from here on uses pitcher folds.**
+
+::: {.callout-note title="Other ways CV can lie"}
+- **Time.** If you'll predict future seasons, train on earlier dates and
+  validate on later ones.
+- **Preprocessing.** Anything learned from data (target encodings, imputation
+  values, feature selection) must be learned inside each fold, or it leaks.
+- **Tuning on the test set.** Each look at test data you use to make a choice
+  turns it into validation data. Look once.
+:::
+
+# Hyperparameter tuning
+
+## Strategy
+
+1. **Fix a high learning rate** (`eta = 0.1`) so each trial is fast, and let
+   early stopping pick the number of rounds inside every trial.
+2. **Search the tree and regularization parameters** with pitcher-fold CV.
+3. **Refit the winner with a low learning rate** (`eta = 0.05`) and early
+   stopping. A lower rate almost never hurts and usually helps a little.
+   (Explore mode keeps `eta = 0.1` here to stay fast.)
+
+## Grid, random or Bayesian?
+
+- **Grid search** tries every combination. With 7 parameters at 4 values each
+  that is 16,384 fits. It also wastes effort: if one parameter barely matters,
+  most of the grid repeats the same few values of the ones that do.
+- **Random search** samples combinations at random. For the same budget it
+  tries far more distinct values of each important parameter. 20–60 random
+  trials usually find something within noise of the best. **This book uses
+  it.**
+- **Bayesian optimization** fits a model of "score as a function of
+  parameters" to the trials so far, then tries the most promising point next.
+  It is more sample-efficient when each trial is expensive. An optional
+  example is at the end of this chapter.
+
+## The search space
+
+Parameters that act multiplicatively (`lambda`, `min_child_weight`) are
+sampled on a **log scale**, so 1 to 10 gets as much attention as 10 to 100.
+The defaults are always included as the first candidate, so tuning can never
+make things worse than not tuning.
+
+```{r}
+#| label: search-space
+default_candidate <- list(max_depth = 6, min_child_weight = 1, subsample = 1,
+                          colsample_bytree = 1, lambda = 1, alpha = 0, gamma = 0)
+
+random_candidate <- function() list(
+  max_depth        = sample(3:10, 1),
+  min_child_weight = round(exp(runif(1, log(1), log(300)))),
+  subsample        = round(runif(1, 0.5, 1), 2),
+  colsample_bytree = round(runif(1, 0.4, 1), 2),
+  lambda           = signif(exp(runif(1, log(0.1), log(50))), 2),
+  alpha            = if (runif(1) < 0.5) 0 else signif(exp(runif(1, log(0.01), log(5))), 2),
+  gamma            = if (runif(1) < 0.5) 0 else signif(runif(1, 0, 2), 2)
+)
+
+base_params <- function(m) list(
+  objective   = spec_of(m)$objective,
+  eval_metric = spec_of(m)$eval_metric,
+  nthread     = n_threads,
+  seed        = 1
+)
+```
+
+## The tuning function
+
+```{r}
+#| label: tune-function
+tune_model <- function(m, fs, n_iter = tune_n_iter, eta = 0.1, seed = 1) {
+  set.seed(seed)
+  rows <- model_rows(train, m)
+  df   <- slice_sample(rows, n = min(nrow(rows), tune_sample_n))
+  d    <- make_dmatrix(df, feature_sets[[fs]], spec_of(m)$label)
+  folds <- pitcher_folds(df$pitcher)
+  metric_col <- paste0("test_", spec_of(m)$eval_metric, "_mean")
+  sd_col     <- paste0("test_", spec_of(m)$eval_metric, "_std")
+
+  candidates <- c(list(default_candidate),
+                  map(seq_len(n_iter - 1), \(i) random_candidate()))
+
+  map(seq_along(candidates), \(i) {
+    p  <- candidates[[i]]
+    cv <- xgb.cv(params = c(base_params(m), list(eta = eta), p),
+                 data = d, nrounds = 3000, folds = folds,
+                 early_stopping_rounds = 30, verbose = 0)
+    log  <- as.data.frame(cv$evaluation_log)
+    best <- cv$early_stop$best_iteration
+    as_tibble(p) |>
+      mutate(candidate = i, best_iter = best,
+             cv_score = log[[metric_col]][log$iter == best],
+             cv_sd    = log[[sd_col]][log$iter == best])
+  }) |>
+    list_rbind() |>
+    arrange(cv_score)
+}
+
+best_params <- function(tuning) {
+  tuning |>
+    slice_min(cv_score, n = 1, with_ties = FALSE) |>
+    select(all_of(names(default_candidate))) |>
+    as.list()
+}
+```
+
+## Tuning all ten models
+
+Five models times two feature sets. This is the slow chunk; it runs once and
+is cached.
+
+```{r}
+#| label: tune-all
+combos <- expand_grid(model = model_specs$model, feature_set = names(feature_sets))
+
+tuning_results <- cached("ch9_tuning", combos |>
+  mutate(tuning = map2(model, feature_set, \(m, fs) {
+    message("Tuning ", m, " / ", fs)
+    tune_model(m, fs)
+  })))
+
+tuning_results |>
+  mutate(best = map(tuning, \(t) slice_min(t, cv_score, n = 1, with_ties = FALSE)),
+         default_score = map_dbl(tuning, \(t) t$cv_score[t$candidate == 1])) |>
+  unnest(best) |>
+  mutate(gain_vs_default = default_score - cv_score) |>
+  select(model, feature_set, cv_score, cv_sd, gain_vs_default, best_iter,
+         all_of(names(default_candidate)))
+```
+
+Read `gain_vs_default` against `cv_sd`. When the improvement is smaller than
+the fold-to-fold noise, the tuned model isn't meaningfully better, which is
+common and a useful thing to know: XGBoost's defaults are good.
+
+## What mattered?
+
+Plotting each parameter against the CV score shows which dials the score is
+actually sensitive to. Shown for the full-feature swing model:
+
+```{r}
+#| label: tuning-sensitivity
+#| fig-height: 6
+tuning_results |>
+  filter(model == "swing", feature_set == "full") |>
+  pull(tuning) |> pluck(1) |>
+  mutate(best = cv_score == min(cv_score)) |>
+  pivot_longer(all_of(names(default_candidate)), names_to = "param", values_to = "value") |>
+  ggplot(aes(value, cv_score, colour = best)) +
+  geom_point(size = 2) +
+  scale_colour_manual(values = c(`FALSE` = "grey40", `TRUE` = "firebrick"),
+                      labels = c("Other candidates", "Best"), name = NULL) +
+  facet_wrap(~ param, scales = "free_x") +
+  labs(x = NULL, y = "CV log loss (lower is better)",
+       title = "Random search: score vs. each parameter (swing, full features)")
+```
+
+A clear pattern (scores getting worse as a parameter moves one way) means the
+parameter matters; a flat cloud means it doesn't, at least within the range
+searched. With only 20 candidates, treat this as a hint, not a verdict.
+
+## Optional: Bayesian optimization
+
+This needs the `ParBayesianOptimization` package and is **not run** by
+default. It optimizes the same CV score, choosing each new trial based on all
+previous ones.
+
+```{r}
+#| label: bayes-opt
+#| eval: false
+library(ParBayesianOptimization)
+
+rows <- model_rows(train, "swing") |> slice_sample(n = tune_sample_n)
+d_b  <- make_dmatrix(rows, feature_sets$full, "swing")
+folds_b <- pitcher_folds(rows$pitcher)
+
+score_fn <- function(max_depth, min_child_weight, subsample, colsample_bytree, lambda) {
+  cv <- xgb.cv(
+    params = c(base_params("swing"),
+               list(eta = 0.1, max_depth = max_depth, min_child_weight = min_child_weight,
+                    subsample = subsample, colsample_bytree = colsample_bytree,
+                    lambda = lambda)),
+    data = d_b, nrounds = 3000, folds = folds_b,
+    early_stopping_rounds = 30, verbose = 0
+  )
+  log <- as.data.frame(cv$evaluation_log)
+  # bayesOpt maximizes, so return negative log loss
+  list(Score = -log$test_logloss_mean[log$iter == cv$early_stop$best_iteration])
+}
+
+bayes <- bayesOpt(
+  FUN = score_fn,
+  bounds = list(max_depth = c(3L, 10L), min_child_weight = c(1, 300),
+                subsample = c(0.5, 1), colsample_bytree = c(0.4, 1),
+                lambda = c(0.1, 50)),
+  initPoints = 8, iters.n = 20
+)
+getBestPars(bayes)
+```
+
+::: {.callout-tip title="Check yourself"}
+1. Why tune with `eta = 0.1` but fit the final model with `eta = 0.05`?
+2. Why sample `lambda` on a log scale?
+3. The tuned model beats the default by 0.0004 log loss with a CV standard deviation of 0.002. What do you conclude?
+:::
+
+# The final ten models
+
+Each final model uses its tuned parameters, a lower learning rate, and early
+stopping against the validation pitchers.
+
+```{r}
+#| label: final-models
+fit_final <- function(m, fs, tuned, eta = eta_final) {
+  d_fit   <- make_dmatrix(model_rows(train_fit,   m), feature_sets[[fs]], spec_of(m)$label)
+  d_valid <- make_dmatrix(model_rows(train_valid, m), feature_sets[[fs]], spec_of(m)$label)
+  xgb.train(
+    params  = c(base_params(m), list(eta = eta), tuned),
+    data    = d_fit,
+    nrounds = 10000,
+    evals   = list(valid = d_valid),
+    early_stopping_rounds = 100,
+    verbose = 0
+  )
+}
+
+final_models <- cached("ch10_final_models", tuning_results |>
+  mutate(
+    params  = map(tuning, best_params),
+    booster = pmap(list(model, feature_set, params), \(m, fs, p) {
+      message("Fitting final ", m, " / ", fs)
+      fit_final(m, fs, p)
+    }),
+    best_iter = map_int(booster, \(b) as.integer(attributes(b)$early_stop$best_iteration))
+  ))
+
+get_model <- function(m, fs) {
+  final_models$booster[[which(final_models$model == m & final_models$feature_set == fs)]]
+}
+
+final_models |> select(model, feature_set, best_iter)
+```
+
+`final_models` is a tibble with a list column of boosters. Saving it with
+`saveRDS()` (which `cached()` does) keeps everything, including the evaluation
+logs. Chapter 13 covers the other ways to save a model.
+
+# Evaluation and calibration
+
+## Test-set predictions
+
+```{r}
+#| label: test-predictions
+test_preds <- final_models |>
+  mutate(pred = pmap(list(model, feature_set, booster), \(m, fs, b) {
+    df <- model_rows(test, m)
+    tibble(y = df[[spec_of(m)$label]],
+           p = predict(b, make_dmatrix(df, feature_sets[[fs]])),
+           pitch_type = df$pitch_type,
+           balls = df$balls, strikes = df$strikes)
+  })) |>
+  select(model, feature_set, pred)
+```
+
+## Metrics, and what each one tells you
+
+::: {.callout-note title="Refresher: classification metrics"}
+- **Log loss**: the training objective. Punishes confident wrong answers
+  hard. Lower is better. Sensitive to both ranking and calibration.
+- **AUC**: probability a random positive is ranked above a random negative.
+  Pure *ranking*; ignores whether probabilities are right. 0.5 = coin flip.
+- **Brier score**: mean squared error of the probability. Like log loss, it
+  rewards calibration, but punishes confident mistakes less harshly.
+- **Skill vs. base rate**: $1 - \text{LL}_{model}/\text{LL}_{base}$, the share
+  of the base-rate model's log loss removed. The easiest number to compare
+  across models with different base rates.
+
+**Regression metrics** (xwOBA): RMSE, MAE, and $R^2$ (share of variance
+explained).
+:::
+
+```{r}
+#| label: metrics-table
+binary_metrics <- function(y, p) {
+  base <- rep(mean(y), length(y))
+  tibble(n = length(y), base_rate = mean(y),
+         log_loss = log_loss(y, p), auc = auc(y, p), brier = brier(y, p),
+         skill = 1 - log_loss(y, p) / log_loss(y, base))
+}
+reg_metrics <- function(y, p) {
+  tibble(n = length(y), mean_y = mean(y), rmse = rmse(y, p), mae = mae(y, p),
+         r2 = r2(y, p))
+}
+
+test_metrics <- test_preds |>
+  mutate(metrics = map2(model, pred, \(m, d) {
+    if (spec_of(m)$objective == "binary:logistic") binary_metrics(d$y, d$p)
+    else reg_metrics(d$y, d$p)
+  }))
+
+test_metrics |> filter(model != "xwoba") |> select(-pred) |> unnest(metrics)
+test_metrics |> filter(model == "xwoba") |> select(-pred) |> unnest(metrics) |>
+  select(model, feature_set, n, mean_y, rmse, mae, r2)
+```
+
+## What location adds
+
+```{r}
+#| label: stuff-vs-full
+test_metrics |>
+  select(-pred) |>
+  unnest(metrics) |>
+  mutate(score = coalesce(skill, r2)) |>
+  ggplot(aes(model, score, fill = feature_set)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = c(full = "#2C7FB8", stuff = "#FDAE61"),
+                    labels = c(full = "Stuff + location + count", stuff = "Stuff only")) +
+  labs(x = NULL, y = "Skill (xwOBA: R²)", fill = NULL,
+       title = "How much each model learns, with and without location") +
+  theme(legend.position = "bottom")
+```
+
+Expect a huge location effect for **swing** and **called strike** (those are
+mostly *about* location), a moderate one for **whiff**, and small ones for
+**in play** and **xwOBA**, where the pitch's characteristics carry more of the
+signal. Contact quality is mostly noise at the pitch level: a low $R^2$ for
+xwOBA is normal, not a failure.
+
+## Calibration: can you trust the probabilities?
+
+A model is **calibrated** if, among pitches it gives a 30% whiff chance, about
+30% are whiffs. AUC can't see calibration; a calibration plot can.
+
+```{r}
+#| label: calibration
+#| fig-height: 6
+calibration_bins <- function(y, p, n_bins = 20) {
+  tibble(y, p) |>
+    mutate(bin = ntile(p, n_bins)) |>
+    summarise(p_mean = mean(p), y_mean = mean(y), n = n(),
+              se = sqrt(y_mean * (1 - y_mean) / n), .by = bin)
+}
+ece <- function(y, p, n_bins = 20) {           # expected calibration error
+  calibration_bins(y, p, n_bins) |> summarise(sum(n * abs(p_mean - y_mean)) / sum(n)) |> pull()
+}
+
+calib <- test_preds |>
+  filter(model != "xwoba") |>
+  mutate(bins = map(pred, \(d) calibration_bins(d$y, d$p)),
+         ece  = map_dbl(pred, \(d) ece(d$y, d$p)))
+
+calib |>
+  select(model, feature_set, bins) |>
+  unnest(bins) |>
+  ggplot(aes(p_mean, y_mean, colour = feature_set)) +
+  geom_abline(linetype = "dashed", colour = "grey50") +
+  geom_pointrange(aes(ymin = y_mean - 2 * se, ymax = y_mean + 2 * se), size = 0.2) +
+  geom_line() +
+  facet_wrap(~ model, scales = "free") +
+  labs(x = "Predicted probability (bin average)", y = "Observed rate",
+       colour = NULL, title = "Calibration on test pitchers (dashed = perfect)")
+
+calib |> select(model, feature_set, ece)
+```
+
+Models trained on log loss are usually well calibrated overall. The places to
+check are **subgroups**: a model can be calibrated on average and still be
+off for, say, two-strike counts.
+
+```{r}
+#| label: calibration-subgroups
+test_preds |>
+  filter(model == "whiff", feature_set == "full") |>
+  pull(pred) |> pluck(1) |>
+  summarise(predicted = mean(p), observed = mean(y), n = n(), .by = strikes) |>
+  arrange(strikes)
+```
+
+## Fixing calibration (when you need to)
+
+Two standard fixes, both learned on **validation** predictions and applied to
+test:
+
+- **Platt scaling**: fit a logistic regression of the outcome on the model's
+  log-odds. Corrects a model that's systematically over- or under-confident.
+- **Isotonic regression**: fit a non-decreasing step function from predicted
+  to observed. More flexible, needs more data.
+
+```{r}
+#| label: recalibration
+recal_model <- get_model("whiff", "full")
+valid_df <- model_rows(train_valid, "whiff")
+test_df  <- model_rows(test, "whiff")
+p_val  <- predict(recal_model, make_dmatrix(valid_df, feature_sets$full))
+p_test <- predict(recal_model, make_dmatrix(test_df,  feature_sets$full))
+
+platt <- glm(y ~ qlogis(p), family = binomial,
+             data = tibble(y = valid_df$whiff, p = p_val))
+iso   <- as.stepfun(isoreg(p_val, valid_df$whiff))
+
+tibble(
+  version  = c("Raw XGBoost", "Platt scaled", "Isotonic"),
+  p = list(p_test,
+           predict(platt, tibble(p = p_test), type = "response"),
+           pmin(pmax(iso(p_test), 1e-6), 1 - 1e-6))
+) |>
+  mutate(log_loss = map_dbl(p, \(x) log_loss(test_df$whiff, x)),
+         ece      = map_dbl(p, \(x) ece(test_df$whiff, x)),
+         auc      = map_dbl(p, \(x) auc(test_df$whiff, x))) |>
+  select(-p)
+```
+
+Usually the raw model is already fine and recalibration changes little. (The
+validation pitchers were also used for early stopping, which makes them
+slightly optimistic; with plenty of data that's a minor effect.) The fixes
+earn their keep when something has **distorted** the probabilities, such as:
+
+## How `scale_pos_weight` breaks probabilities
+
+`scale_pos_weight` is the most-recommended fix for "imbalanced" data. Here's
+what it does to a whiff model:
+
+```{r}
+#| label: scale-pos-weight
+spw_fit <- model_rows(train_fit, "whiff") |>
+  slice_sample(n = min(150000, nrow(model_rows(train_fit, "whiff"))))
+d_spw     <- make_dmatrix(spw_fit, feature_sets$full, "whiff")
+d_spw_val <- make_dmatrix(model_rows(train_valid, "whiff"), feature_sets$full, "whiff")
+ratio     <- sum(spw_fit$whiff == 0) / sum(spw_fit$whiff == 1)
+
+spw <- cached("ch11_spw", map(c(1, ratio), \(w) xgb.train(
+  params = list(objective = "binary:logistic", eval_metric = "logloss",
+                nthread = n_threads, seed = 1, eta = 0.1, scale_pos_weight = w),
+  data = d_spw, nrounds = 2000, evals = list(valid = d_spw_val),
+  early_stopping_rounds = 50, verbose = 0)))
+
+d_test_whiff <- make_dmatrix(test_df, feature_sets$full)
+tibble(scale_pos_weight = c(1, round(ratio, 2)),
+       p = map(spw, \(m) predict(m, d_test_whiff))) |>
+  mutate(mean_predicted = map_dbl(p, mean),
+         actual_rate    = mean(test_df$whiff),
+         log_loss       = map_dbl(p, \(x) log_loss(test_df$whiff, x)),
+         auc            = map_dbl(p, \(x) auc(test_df$whiff, x))) |>
+  select(-p)
+```
+
+AUC barely moves (the *ranking* is about the same), but the predicted
+probabilities are inflated far above the real whiff rate and log loss gets
+worse. Since this project multiplies probabilities by run values, **never use
+`scale_pos_weight` here.** Imbalance isn't a problem for log loss; the model
+simply learns small probabilities.
+
+## Regression check: xwOBA
+
+```{r}
+#| label: xwoba-check
+test_preds |>
+  filter(model == "xwoba") |>
+  select(feature_set, pred) |>
+  unnest(pred) |>
+  mutate(bin = ntile(p, 20), .by = feature_set) |>
+  summarise(predicted = mean(p), observed = mean(y), .by = c(feature_set, bin)) |>
+  ggplot(aes(predicted, observed, colour = feature_set)) +
+  geom_abline(linetype = "dashed", colour = "grey50") +
+  geom_point() + geom_line() +
+  labs(x = "Predicted xwOBA (bin average)", y = "Observed xwOBA",
+       colour = NULL, title = "xwOBA on contact: binned predicted vs. observed")
+```
+
+The predicted range is narrow compared with individual outcomes. Pitch
+characteristics shift average contact quality by tens of points of xwOBA;
+the outcome of any one ball in play swings by hundreds.
+
+::: {.callout-tip title="Check yourself"}
+1. Model A has better AUC, model B better log loss. Which do you want for multiplying by run values, and why?
+2. Why is a calibration plot by subgroup more useful than one overall?
+3. What does `scale_pos_weight` change about the model's objective?
+:::
+
+# Interpretation: importance, SHAP and explaining a pitch
+
+The two models explained here are the **full-feature swing model** and the
+**stuff-only whiff model**.
+
+```{r}
+#| label: interp-models
+m_swing <- get_model("swing", "full")
+m_whiff <- get_model("whiff", "stuff")
+```
+
+## Built-in importance, and why not to trust it alone
+
+```{r}
+#| label: builtin-importance
+#| fig-height: 6
+xgb.importance(model = m_swing) |>
+  as_tibble() |>
+  pivot_longer(c(Gain, Cover, Frequency), names_to = "measure") |>
+  mutate(Feature = reorder(Feature, value)) |>
+  ggplot(aes(value, Feature)) +
+  geom_col() +
+  facet_wrap(~ measure, scales = "free_x") +
+  labs(x = "Share of total", y = NULL, title = "Built-in importance, swing model (full)")
+```
+
+- **Gain**: total loss reduction from splits on the feature. The most useful
+  of the three.
+- **Cover**: total hessian (≈ rows) passing through those splits.
+- **Frequency**: how many splits use the feature. Inflated for continuous
+  features with many possible thresholds.
+
+All three describe the *model's internals on training data*, and they split
+credit arbitrarily between correlated features (`plate_z` vs. `plate_z_norm`,
+`ivb` vs. `ivb_diff`). Two better tools follow.
+
+## Permutation importance
+
+Shuffle one feature on the **test** set, breaking its link with the outcome,
+and measure how much worse the predictions get. It directly answers "how much
+does the model rely on this to predict new data?"
+
+```{r}
+#| label: permutation-importance
+permutation_importance <- function(booster, df, feats, label, n_max = 50000) {
+  df   <- slice_sample(df, n = min(nrow(df), n_max))
+  y    <- df[[label]]
+  base <- log_loss(y, predict(booster, make_dmatrix(df, feats)))
+  map(feats, \(f) {
+    shuffled <- df
+    shuffled[[f]] <- sample(shuffled[[f]])
+    tibble(feature = f,
+           loss_increase = log_loss(y, predict(booster, make_dmatrix(shuffled, feats))) - base)
+  }) |> list_rbind() |> arrange(desc(loss_increase))
+}
+
+perm_swing <- cached("ch12_perm_swing",
+  permutation_importance(m_swing, model_rows(test, "swing"), feature_sets$full, "swing"))
+
+perm_swing |>
+  mutate(feature = reorder(feature, loss_increase)) |>
+  ggplot(aes(loss_increase, feature)) +
+  geom_col() +
+  labs(x = "Increase in test log loss when shuffled", y = NULL,
+       title = "Permutation importance, swing model (full)")
+```
+
+Correlated features still share credit here: shuffle `plate_z` and the model
+can partly fall back on `plate_z_norm`, so both look less important than
+"location height" really is. For groups like that, shuffle the group
+together.
+
+## SHAP values
+
+SHAP values split each **individual** prediction into additive pieces, one per
+feature, on the log-odds scale:
+
+$$\text{log-odds}(x) = \underbrace{\phi_0}_{\text{baseline}} + \sum_{j} \phi_j(x)$$
+
+They come from game theory (Shapley values): each feature's contribution is
+its average marginal effect across all orders in which features could be
+added. XGBoost computes them exactly and fast for trees (TreeSHAP) with
+`predcontrib = TRUE`.
+
+```{r}
+#| label: shap-compute
+shap_rows <- model_rows(test, "swing") |> slice_sample(n = shap_sample_n)
+d_shap    <- make_dmatrix(shap_rows, feature_sets$full)
+shap      <- predict(m_swing, d_shap, predcontrib = TRUE)   # rows x (features + 1)
+
+dim(shap)
+tail(colnames(shap), 3)
+
+# Additivity check: SHAP values sum exactly to the model's log-odds
+margin <- predict(m_swing, d_shap, outputmargin = TRUE)
+max(abs(rowSums(shap) - margin))
+```
+
+The last column, `(Intercept)`, is the baseline $\phi_0$. The near-zero
+maximum difference confirms the pieces add up to the prediction.
+
+```{r}
+#| label: shap-long
+shap_long <- function(shap, rows, feats) {
+  values <- rows |>
+    select(all_of(feats)) |>
+    mutate(across(everything(), \(x) if (is.numeric(x)) percent_rank(x) else NA_real_),
+           row = row_number()) |>
+    pivot_longer(-row, names_to = "feature", values_to = "value_pct")
+  as_tibble(shap[, feats, drop = FALSE]) |>
+    mutate(row = row_number()) |>
+    pivot_longer(-row, names_to = "feature", values_to = "shap") |>
+    left_join(values, by = c("row", "feature"))
+}
+
+swing_shap <- shap_long(shap, shap_rows, feature_sets$full)
+```
+
+## Global view: what drives swings?
+
+```{r}
+#| label: shap-summary
+#| fig-height: 7
+top_feats <- swing_shap |>
+  summarise(mean_abs = mean(abs(shap)), .by = feature) |>
+  slice_max(mean_abs, n = 15)
+
+swing_shap |>
+  filter(feature %in% top_feats$feature) |>
+  mutate(feature = factor(feature, levels = rev(top_feats$feature))) |>
+  ggplot(aes(shap, feature, colour = value_pct)) +
+  geom_vline(xintercept = 0, colour = "grey60") +
+  geom_jitter(height = 0.25, size = 0.6, alpha = 0.5) +
+  scale_colour_viridis_c(name = "Feature value\n(percentile)", na.value = "grey50") +
+  labs(x = "SHAP value (log-odds of swing)", y = NULL,
+       title = "SHAP summary, swing model (full)",
+       subtitle = "Each dot is one pitch; colour shows the feature's value")
+```
+
+Read it row by row: the spread shows how much a feature moves predictions,
+and the colour shows the direction. For example, a wide spread for
+`plate_z_norm` with high values (yellow) on one side and low on the other
+means height in the zone pushes swing probability up or down by a lot.
+
+## Dependence plots: the shape of an effect
+
+```{r}
+#| label: shap-dependence
+#| fig-height: 5
+dep <- function(shap_df, rows, feat, colour_by) {
+  x_values <- rows[[feat]]
+  colours  <- factor(rows[[colour_by]])
+  shap_df |>
+    filter(feature == feat) |>
+    mutate(x = x_values[row], colour = colours[row]) |>
+    ggplot(aes(x, shap, colour = colour)) +
+    geom_point(size = 0.7, alpha = 0.5) +
+    labs(x = feat, y = paste("SHAP of", feat), colour = colour_by)
+}
+
+dep(swing_shap, shap_rows, "plate_z_norm", "strikes") +
+  labs(title = "Swing: height in the zone, by strikes",
+       subtitle = "With two strikes, batters swing at more pitches out of the zone")
+```
+
+Vertical spread at a given `plate_z_norm` is **interaction**: the same height
+has a different effect depending on other features, here the count.
+
+```{r}
+#| label: shap-whiff
+whiff_rows <- model_rows(test, "whiff") |> slice_sample(n = shap_sample_n)
+whiff_shap_mat <- predict(m_whiff, make_dmatrix(whiff_rows, feature_sets$stuff),
+                          predcontrib = TRUE)
+whiff_shap <- shap_long(whiff_shap_mat, whiff_rows, feature_sets$stuff)
+
+whiff_rows <- whiff_rows |>
+  mutate(group = case_when(pitch_type %in% c("FF", "SI", "FC") ~ "fastball",
+                           pitch_type %in% c("CH", "FS", "FO", "SC") ~ "offspeed",
+                           TRUE ~ "breaking"))
+dep(whiff_shap, whiff_rows, "ivb", "group") +
+  labs(title = "Whiff (stuff only): induced vertical break, by pitch group")
+```
+
+## SHAP interaction values
+
+`predinteraction = TRUE` splits each prediction further into main effects and
+pairwise interaction effects. It's expensive (features² per row), so use a
+small sample.
+
+```{r}
+#| label: shap-interactions
+inter <- cached("ch12_interactions", {
+  rows <- slice_sample(shap_rows, n = min(1000, nrow(shap_rows)))
+  predict(m_swing, make_dmatrix(rows, feature_sets$full), predinteraction = TRUE)
+})
+dim(inter)   # rows x (features + 1) x (features + 1)
+
+feats <- feature_sets$full
+mean_abs <- apply(abs(inter[, feats, feats]), c(2, 3), mean)
+
+as_tibble(mean_abs, rownames = "feature_1") |>
+  pivot_longer(-feature_1, names_to = "feature_2", values_to = "strength") |>
+  filter(feature_1 < feature_2) |>              # each pair once, no diagonal
+  mutate(strength = 2 * strength) |>            # the pair's effect is split across both cells
+  slice_max(strength, n = 10)
+```
+
+## Explaining one pitch
+
+The most-likely whiff among the sampled test pitches, explained:
+
+```{r}
+#| label: explain-one
+p_whiff_sample <- predict(m_whiff, make_dmatrix(whiff_rows, feature_sets$stuff))
+i <- which.max(p_whiff_sample)
+
+one <- whiff_shap |>
+  filter(row == i) |>
+  mutate(value = map_chr(feature, \(f) as.character(whiff_rows[[f]][i]))) |>
+  arrange(desc(abs(shap)))
+
+baseline <- whiff_shap_mat[i, "(Intercept)"]
+cat(sprintf("%s, %s. Baseline P(whiff) = %.3f, prediction = %.3f\n",
+            whiff_rows$player_name[i], as.character(whiff_rows$pitch_type[i]),
+            plogis(baseline), p_whiff_sample[i]))
+
+one |>
+  slice_head(n = 10) |>
+  mutate(label = paste0(feature, " = ", str_trunc(value, 8)),
+         label = reorder(label, abs(shap))) |>
+  ggplot(aes(shap, label, fill = shap > 0)) +
+  geom_col() +
+  scale_fill_manual(values = c(`TRUE` = "firebrick", `FALSE` = "steelblue"), guide = "none") +
+  labs(x = "SHAP (log-odds of whiff)", y = NULL,
+       title = "Why this pitch gets a high whiff probability")
+```
+
+::: {.callout-tip title="Check yourself"}
+1. Why are SHAP values for a classifier in log-odds, and how do you get from the baseline plus SHAP values to a probability?
+2. Two features are almost perfectly correlated. What happens to their permutation importance? To their SHAP values?
+3. What does vertical spread in a dependence plot mean?
+:::
+
+# Advanced XGBoost
+
+## Monotone constraints
+
+Sometimes you know the direction of an effect. The further a taken pitch is
+from the strike zone, the less likely it's called a strike, full stop. A
+**monotone constraint** forces the model to respect that, which guards
+against noisy wiggles and makes the model safer on unusual inputs.
+
+First, a feature that measures distance outside the zone, in inches (0 inside
+the zone; the 0.121 ft is the ball's radius, since any part of the ball
+touching the zone counts):
+
+```{r}
+#| label: zone-dist
+add_zone_dist <- function(df) {
+  df |>
+    mutate(
+      dx = pmax(abs(plate_x) - (17 / 24 + 0.121), 0),
+      dz = pmax(sz_bot - 0.121 - plate_z, plate_z - (sz_top + 0.121), 0),
+      zone_dist = sqrt(dx^2 + dz^2) * 12
+    ) |>
+    select(-dx, -dz)
+}
+
+cs_feats <- c(feature_sets$full, "zone_dist")
+cs_fit   <- model_rows(train_fit,   "called_strike") |> add_zone_dist()
+cs_valid <- model_rows(train_valid, "called_strike") |> add_zone_dist()
+cs_test  <- model_rows(test,        "called_strike") |> add_zone_dist()
+```
+
+Constraints are given as one number per feature **in column order**: +1
+(increasing), −1 (decreasing), 0 (free).
+
+```{r}
+#| label: monotone
+mono <- setNames(rep(0, length(cs_feats)), cs_feats)
+mono["zone_dist"] <- -1
+
+fit_cs <- function(extra = list()) xgb.train(
+  params = c(list(objective = "binary:logistic", eval_metric = "logloss",
+                  nthread = n_threads, seed = 1, eta = 0.1, max_depth = 6), extra),
+  data  = make_dmatrix(cs_fit, cs_feats, "called_strike"),
+  nrounds = 3000,
+  evals = list(valid = make_dmatrix(cs_valid, cs_feats, "called_strike")),
+  early_stopping_rounds = 50, verbose = 0
+)
+
+cs_models <- cached("ch13_monotone", list(
+  free        = fit_cs(),
+  constrained = fit_cs(list(monotone_constraints = unname(mono)))
+))
+
+# Partial dependence: average prediction as zone_dist is set to each value
+partial_dependence <- function(booster, df, feats, feature, grid, n_max = 5000) {
+  df <- slice_sample(df, n = min(nrow(df), n_max))
+  map_dbl(grid, \(v) { df[[feature]] <- v; mean(predict(booster, make_dmatrix(df, feats))) })
+}
+
+grid_in <- seq(0, 12, by = 0.25)
+map(cs_models, \(m) partial_dependence(m, cs_test, cs_feats, "zone_dist", grid_in)) |>
+  as_tibble() |>
+  mutate(zone_dist = grid_in) |>
+  pivot_longer(-zone_dist, names_to = "model", values_to = "p") |>
+  ggplot(aes(zone_dist, p, colour = model)) +
+  geom_line(linewidth = 1) +
+  labs(x = "Distance outside the zone (in)", y = "Average P(called strike)",
+       colour = NULL, title = "Monotone constraint on zone distance")
+
+map(cs_models, \(m) log_loss(cs_test$called_strike,
+                             predict(m, make_dmatrix(cs_test, cs_feats)))) |>
+  as_tibble()
+```
+
+The constrained curve can only go down. If test log loss is about the same,
+take the constrained model: equal accuracy, guaranteed sensible behavior.
+
+## Interaction constraints
+
+`interaction_constraints` lists groups of features allowed to appear together
+in a tree, as **0-based column indices**. Here's a question you can answer
+with it: *how much of the swing model's skill comes from stuff × location
+interactions?* Forbid them and see.
+
+```{r}
+#| label: interaction-constraints
+feats_full <- feature_sets$full
+idx0 <- function(group) match(group, feats_full) - 1      # 0-based indices
+
+groups <- list(idx0(stuff_features), idx0(location_count_features))
+
+ic_fit <- model_rows(train_fit, "swing") |>
+  slice_sample(n = min(150000, nrow(model_rows(train_fit, "swing"))))
+
+fit_ic <- function(extra = list()) xgb.train(
+  params = c(list(objective = "binary:logistic", eval_metric = "logloss",
+                  nthread = n_threads, seed = 1, eta = 0.1, max_depth = 6), extra),
+  data = make_dmatrix(ic_fit, feats_full, "swing"), nrounds = 3000,
+  evals = list(valid = make_dmatrix(model_rows(train_valid, "swing"), feats_full, "swing")),
+  early_stopping_rounds = 50, verbose = 0
+)
+
+ic_models <- cached("ch13_interaction", list(
+  interactions_allowed     = fit_ic(),
+  no_stuff_x_location      = fit_ic(list(interaction_constraints = groups))
+))
+
+d_swing_test <- make_dmatrix(model_rows(test, "swing"), feats_full)
+map(ic_models, \(m) log_loss(model_rows(test, "swing")$swing, predict(m, d_swing_test))) |>
+  as_tibble()
+```
+
+If forbidding the interactions costs little, the swing decision is mostly
+"location + count" plus a separate "stuff" adjustment. If it costs a lot,
+batters swing differently at different pitch types in the same spot.
+
+## Custom objectives and metrics
+
+Any loss with a gradient and hessian can be an objective. Here is log loss
+written by hand, plus a custom Brier score metric. With a custom objective,
+XGBoost passes and returns **raw margins** (log-odds), so you apply the
+sigmoid yourself.
+
+```{r}
+#| label: custom-objective
+logistic_objective <- function(preds, dtrain) {
+  y <- getinfo(dtrain, "label")
+  p <- plogis(preds)
+  list(grad = p - y, hess = p * (1 - p))
+}
+
+brier_metric <- function(preds, dtrain) {
+  y <- getinfo(dtrain, "label")
+  list(metric = "brier", value = mean((plogis(preds) - y)^2))
+}
+
+d_cust     <- make_dmatrix(ic_fit, feats_full, "swing")
+d_cust_val <- make_dmatrix(model_rows(train_valid, "swing"), feats_full, "swing")
+
+m_custom <- xgb.train(
+  params = list(eta = 0.1, max_depth = 6, nthread = n_threads, seed = 1,
+                disable_default_eval_metric = TRUE),
+  data = d_cust, nrounds = 300,
+  evals = list(valid = d_cust_val),
+  objective = logistic_objective, custom_metric = brier_metric,
+  verbose = 0
+)
+m_builtin <- xgb.train(
+  params = list(objective = "binary:logistic", eta = 0.1, max_depth = 6,
+                nthread = n_threads, seed = 1),
+  data = d_cust, nrounds = 300, verbose = 0
+)
+
+p_custom  <- plogis(predict(m_custom, d_swing_test))   # raw margin -> probability
+p_builtin <- predict(m_builtin, d_swing_test)
+y_swing_test <- model_rows(test, "swing")$swing
+
+tibble(version = c("Hand-written objective", "Built-in binary:logistic"),
+       log_loss = c(log_loss(y_swing_test, p_custom), log_loss(y_swing_test, p_builtin)),
+       correlation_with_builtin = c(cor(p_custom, p_builtin), 1))
+```
+
+They are nearly identical. The small difference is the starting point: the
+built-in objective knows its link function and starts from the base rate's
+log-odds, while with a custom objective XGBoost can't know what your raw
+scores mean, so it starts from a generic value and the first trees spend
+effort catching up.
+Once you can write this, you can write anything: asymmetric losses, losses
+that weight some outcomes by run value, and so on.
+
+## Sample weights
+
+Weights make some rows count more in the loss. A common use: weight recent
+games more when you care about current form.
+
+```{r}
+#| label: weights
+w <- if_else(lubridate::month(ic_fit$game_date) >= 8, 2, 1)   # Aug+ counts double
+d_weighted <- make_dmatrix(ic_fit, feats_full, "swing", weight = w)
+head(getinfo(d_weighted, "weight"))
+```
+
+Weights change *which* data the model fits best but, unlike
+`scale_pos_weight`, uniform-within-class weights like these don't bias the
+probabilities.
+
+## Other boosters: DART, linear, random forest
+
+```{r}
+#| label: boosters
+booster_comparison <- cached("ch13_boosters", {
+  d_b <- make_dmatrix(ic_fit, feats_full, "swing")
+
+  # DART: drops a random subset of trees each round (dropout for boosting)
+  m_dart <- xgb.train(
+    params = list(objective = "binary:logistic", booster = "dart", eta = 0.1,
+                  max_depth = 6, rate_drop = 0.1, skip_drop = 0.5,
+                  nthread = n_threads, seed = 1),
+    data = d_b, nrounds = 300, verbose = 0)
+
+  # Random forest: many deep trees in ONE round, no shrinkage
+  m_rf <- xgb.train(
+    params = list(objective = "binary:logistic", num_parallel_tree = 200, eta = 1,
+                  max_depth = 12, min_child_weight = 10, subsample = 0.63,
+                  colsample_bynode = 0.5, nthread = n_threads, seed = 1),
+    data = d_b, nrounds = 1, verbose = 0)
+
+  # Linear booster: needs numeric columns, so one-hot pitch_type and impute
+  to_matrix <- function(df) {
+    df <- impute_medians(df[, feats_full], feats_full, train)
+    model.matrix(~ . - 1, data = df)
+  }
+  x_lin <- to_matrix(ic_fit)
+  m_lin <- xgb.train(
+    params = list(objective = "binary:logistic", booster = "gblinear", eta = 0.5,
+                  lambda = 1, alpha = 0, nthread = n_threads),
+    data = xgb.DMatrix(x_lin, label = ic_fit$swing, nthread = n_threads),
+    nrounds = 200, verbose = 0)
+
+  x_test_lin <- to_matrix(model_rows(test, "swing"))
+  list(dart = predict(m_dart, d_swing_test),
+       random_forest = predict(m_rf, d_swing_test),
+       gblinear = predict(m_lin, x_test_lin))
+})
+
+tibble(
+  model = c("Logistic regression (curves)", "gblinear", "Random forest",
+            "DART", "gbtree, tuned (final)"),
+  p = list(predict(glm_curved, glm_test, type = "response"),
+           booster_comparison$gblinear, booster_comparison$random_forest,
+           booster_comparison$dart, predict(m_swing, d_swing_test))
+) |>
+  mutate(log_loss = map_dbl(p, \(x) log_loss(y_swing_test, x)),
+         auc      = map_dbl(p, \(x) auc(y_swing_test, x))) |>
+  select(-p) |>
+  arrange(log_loss)
+```
+
+- **gblinear** is just a (regularized) logistic regression fit by boosting: it
+  lands near the linear GLM and can't learn the zone's shape.
+- **Random forest** is decent but its probabilities are often poorly
+  calibrated, and it can't take small corrective steps the way boosting does.
+- **DART** sometimes edges out plain boosting, at the cost of slower training
+  and prediction, and early stopping is unreliable with it because dropout
+  makes the validation score noisy.
+
+## Continuing training, slicing and inspecting trees
+
+```{r}
+#| label: model-surgery
+m_small <- xgb.train(params = list(objective = "binary:logistic", eta = 0.1,
+                                   nthread = n_threads, seed = 1),
+                     data = d_cust, nrounds = 50, verbose = 0)
+
+# Add 50 more rounds to an existing model
+m_more <- xgb.train(params = list(objective = "binary:logistic", eta = 0.1,
+                                  nthread = n_threads, seed = 1),
+                    data = d_cust, nrounds = 50, xgb_model = m_small, verbose = 0)
+xgb.get.num.boosted.rounds(m_more)
+
+# Keep only the first 10 rounds
+m_first10 <- m_more[1:10]
+xgb.get.num.boosted.rounds(m_first10)
+
+# Every split of the first tree, as a table. The tree-dump tools don't
+# support categorical features, so this uses a model without pitch_type.
+numeric_feats <- setdiff(feats_full, "pitch_type")
+m_numeric <- xgb.train(params = list(objective = "binary:logistic", eta = 0.1,
+                                     max_depth = 3, nthread = n_threads, seed = 1),
+                       data = make_dmatrix(ic_fit, numeric_feats, "swing"),
+                       nrounds = 20, verbose = 0)
+xgb.model.dt.tree(m_numeric, trees = 1) |> as_tibble()   # trees is 1-based
+```
+
+`xgb.plot.tree(m_numeric, tree_idx = 1)` draws that tree if you have the
+`DiagrammeR` package installed. In the table, `Tree` and `Node` are 0-based
+IDs, `Split` is the threshold, `Yes`/`No`/`Missing` say where rows go (note
+the learned direction for missing values), and `Gain`/`Cover` match the
+importance definitions from Chapter 12.
+
+## Saving and loading
+
+```{r}
+#| label: save-load
+# 1. R's own serializer: keeps everything, including R attributes (eval log)
+saveRDS(m_swing, file.path(cache_dir, "swing_full.rds"))
+m_back <- readRDS(file.path(cache_dir, "swing_full.rds"))
+
+# 2. XGBoost's format: portable to Python, C++, Java, etc.
+xgb.save(m_swing, file.path(cache_dir, "swing_full.json"))
+m_json <- xgb.load(file.path(cache_dir, "swing_full.json"))
+
+p_orig <- predict(m_swing, d_swing_test)
+c(rds_identical = all.equal(p_orig, predict(m_back, d_swing_test)),
+  json_identical = all.equal(p_orig, predict(m_json, d_swing_test)))
+```
+
+Two traps:
+
+- `xgb.save()` does **not** keep R-only attributes such as the evaluation log
+  and the 1-based `best_iteration`, and it does **not** save factor levels.
+  Save `levels(pitches$pitch_type)` alongside the model and rebuild the factor
+  with the same levels before predicting.
+- Never save an `xgb.DMatrix` with `saveRDS()`: it is a pointer to C memory
+  and won't survive. Save the data, rebuild the DMatrix.
+
+## Reproducibility, speed and scale
+
+- **Reproducibility:** set `seed` in the parameters. Results can still differ
+  across thread counts and XGBoost versions because floating-point sums are
+  order-dependent.
+- **Speed:** `tree_method = "hist"` (the default) with a lower `max_bin` is
+  faster; `device = "cuda"` runs on an NVIDIA GPU, often 5–20× faster for
+  data this size.
+- **Memory:** `xgb.QuantileDMatrix()` builds the binned data directly and uses
+  far less memory than `xgb.DMatrix()` for large data; `xgb.ExtMemDMatrix()`
+  streams data from disk when it won't fit in RAM. Both matter if you train
+  on all 12 seasons at once.
+
+# Putting it together: a pitch grade
+
+The four outcome models plus xwOBA combine into one number per pitch: its
+**expected run value** (xRV). Averaged over a pitcher's pitches and scaled,
+that is a Stuff+ (stuff-only models) or Pitching+ (full models) style grade.
+
+## Run values by count
+
+What a strike, ball or foul is worth depends on the count. The data already
+has the answer: `delta_run_exp` is the change in run expectancy on each pitch
+(from the batter's side, so negative is good for the pitcher).
+
+```{r}
+#| label: run-values
+event_of <- function(description) case_when(
+  description %in% c("called_strike", "swinging_strike", "swinging_strike_blocked") ~ "strike",
+  description %in% c("ball", "blocked_ball") ~ "ball",
+  description %in% c("foul", "foul_tip") ~ "foul",
+  description == "hit_into_play" ~ "in_play"
+)
+
+rv_by_count <- pitches |>
+  mutate(event = event_of(description)) |>
+  filter(event %in% c("strike", "ball", "foul"), !is.na(delta_run_exp)) |>
+  summarise(rv = mean(delta_run_exp), .by = c(balls, strikes, event)) |>
+  pivot_wider(names_from = event, values_from = rv, names_prefix = "rv_")
+
+rv_by_count |> arrange(balls, strikes)
+
+# Ball in play: run value as a linear function of xwOBA, shifted by count
+in_play_rows <- pitches |> filter(in_play == 1, !is.na(xwoba), !is.na(delta_run_exp))
+rv_in_play_fit <- lm(delta_run_exp ~ xwoba + factor(paste(balls, strikes)),
+                     data = in_play_rows)
+coef(rv_in_play_fit)["xwoba"]
+```
+
+For **Stuff+**, the grade should not depend on the counts a pitcher happens to
+throw in, so it uses **count-neutral** run values (averaged over how often
+each count occurs). **Pitching+** uses each pitch's actual count.
+
+```{r}
+#| label: neutral-rv
+count_freq <- pitches |> count(balls, strikes, name = "freq")
+rv_neutral <- rv_by_count |>
+  left_join(count_freq, by = c("balls", "strikes")) |>
+  summarise(across(c(rv_strike, rv_ball, rv_foul), \(x) weighted.mean(x, freq, na.rm = TRUE)))
+
+neutral_in_play_intercept <- mean(predict(rv_in_play_fit, in_play_rows |> mutate(xwoba = 0)))
+rv_neutral
+```
+
+## The expected run value of a pitch
+
+$$
+\begin{aligned}
+\text{xRV} =\; & P(\text{swing}) \Big[ P(\text{whiff} \mid \text{swing})\, RV_{\text{strike}} \\
+& \quad + \big(1 - P(\text{whiff} \mid \text{swing})\big) \big( P(\text{in play} \mid \text{contact})\, RV_{\text{in play}}(\widehat{\text{xwOBA}}) + (1 - P(\text{in play} \mid \text{contact}))\, RV_{\text{foul}} \big) \Big] \\
++\; & \big(1 - P(\text{swing})\big) \Big[ P(\text{strike} \mid \text{take})\, RV_{\text{strike}} + \big(1 - P(\text{strike} \mid \text{take})\big) RV_{\text{ball}} \Big]
+\end{aligned}
+$$
+
+Every component model must predict **every pitch**, not only its own rows:
+the whiff model gives P(whiff | swing) for pitches that were taken too,
+because xRV asks "what would have happened if he'd swung?"
+
+```{r}
+#| label: xrv-function
+xrv <- function(p_swing, p_whiff, p_in_play, xwoba_hat, p_cs,
+                rv_strike, rv_ball, rv_foul, rv_in_play) {
+  p_swing * (p_whiff * rv_strike +
+             (1 - p_whiff) * (p_in_play * rv_in_play + (1 - p_in_play) * rv_foul)) +
+    (1 - p_swing) * (p_cs * rv_strike + (1 - p_cs) * rv_ball)
+}
+```
+
+## Honest predictions for every pitch: cross-fitting
+
+To grade *all* pitchers, you need predictions for training pitchers too. The
+final models have seen those pitchers, so their predictions would be
+over-confident. **Cross-fitting** fixes this: split pitchers into 5 folds,
+train on 4, predict the 5th, rotate. Every pitch gets a prediction from a
+model that never saw its pitcher.
+
+```{r}
+#| label: cross-fit
+set.seed(7)
+ids  <- unique(pitches$pitcher)
+pitches$grade_fold <- sample(rep_len(1:n_folds, length(ids)))[match(pitches$pitcher, ids)]
+
+cross_fit <- function(m, fs, params, nrounds) {
+  out <- rep(NA_real_, nrow(pitches))
+  for (k in 1:n_folds) {
+    train_k <- model_rows(filter(pitches, grade_fold != k), m)
+    booster <- xgb.train(params = params, nrounds = nrounds, verbose = 0,
+                         data = make_dmatrix(train_k, feature_sets[[fs]], spec_of(m)$label))
+    idx <- which(pitches$grade_fold == k)
+    out[idx] <- predict(booster, make_dmatrix(pitches[idx, ], feature_sets[[fs]]))
+  }
+  out
+}
+
+component_preds <- cached(paste0("ch14_components_", grade_method), {
+  final_models |>
+    mutate(pred = pmap(list(model, feature_set, params, booster, best_iter),
+                       \(m, fs, p, b, n) {
+      message("Predicting ", m, " / ", fs, " (", grade_method, ")")
+      if (grade_method == "cross_fit") {
+        cross_fit(m, fs, c(base_params(m), list(eta = eta_final), p), n)
+      } else {
+        predict(b, make_dmatrix(pitches, feature_sets[[fs]]))
+      }
+    })) |>
+    mutate(col = paste(feature_set, model, sep = "_")) |>
+    select(col, pred) |>
+    deframe() |>
+    as_tibble()
+})
+
+graded <- bind_cols(pitches, component_preds)
+```
+
+## Expected run value per pitch
+
+```{r}
+#| label: compute-xrv
+graded <- graded |>
+  left_join(rv_by_count, by = c("balls", "strikes")) |>
+  mutate(
+    rv_in_play_count = predict(rv_in_play_fit,
+                               tibble(xwoba = full_xwoba, balls = balls, strikes = strikes)),
+    xrv_pitching = xrv(full_swing, full_whiff, full_in_play, full_xwoba, full_called_strike,
+                       rv_strike, rv_ball, rv_foul, rv_in_play_count),
+    rv_in_play_neutral = neutral_in_play_intercept +
+      coef(rv_in_play_fit)["xwoba"] * stuff_xwoba,
+    xrv_stuff = xrv(stuff_swing, stuff_whiff, stuff_in_play, stuff_xwoba, stuff_called_strike,
+                    rv_neutral$rv_strike, rv_neutral$rv_ball, rv_neutral$rv_foul,
+                    rv_in_play_neutral)
+  )
+
+graded |>
+  summarise(mean_actual_rv = mean(delta_run_exp, na.rm = TRUE),
+            mean_xrv_pitching = mean(xrv_pitching, na.rm = TRUE),
+            mean_xrv_stuff = mean(xrv_stuff, na.rm = TRUE),
+            cor_pitching_vs_actual = cor(xrv_pitching, delta_run_exp, use = "complete.obs"))
+```
+
+The average xRV should land close to the average actual run value. The
+pitch-level correlation is small, and that's expected: one pitch's outcome is
+mostly noise. Grades come from averaging hundreds of pitches.
+
+## Stuff+ and Pitching+
+
+Scaled so 100 is average and 10 points is one standard deviation, with
+**higher = better for the pitcher** (lower xRV).
+
+```{r}
+#| label: grades
+scale_plus <- function(x) 100 + 10 * (mean(x) - x) / sd(x)
+
+pitch_grades <- graded |>
+  summarise(n = n(),
+            xrv_stuff = mean(xrv_stuff, na.rm = TRUE),
+            xrv_pitching = mean(xrv_pitching, na.rm = TRUE),
+            actual_rv_per_100 = -100 * mean(delta_run_exp, na.rm = TRUE),
+            .by = c(pitcher, player_name, pitch_type)) |>
+  filter(n >= grade_min_pitches) |>
+  mutate(stuff_plus = scale_plus(xrv_stuff),
+         pitching_plus = scale_plus(xrv_pitching))
+
+pitch_grades |>
+  slice_max(stuff_plus, n = 15) |>
+  select(player_name, pitch_type, n, stuff_plus, pitching_plus, actual_rv_per_100)
+
+pitcher_grades <- graded |>
+  summarise(n = n(),
+            xrv_stuff = mean(xrv_stuff, na.rm = TRUE),
+            xrv_pitching = mean(xrv_pitching, na.rm = TRUE),
+            .by = c(pitcher, player_name)) |>
+  filter(n >= 500) |>
+  mutate(stuff_plus = scale_plus(xrv_stuff),
+         pitching_plus = scale_plus(xrv_pitching))
+
+pitcher_grades |>
+  slice_max(pitching_plus, n = 15) |>
+  select(player_name, n, stuff_plus, pitching_plus)
+```
+
+```{r}
+#| label: grade-scatter
+ggplot(pitch_grades, aes(stuff_plus, pitching_plus)) +
+  geom_point(alpha = 0.4) +
+  geom_smooth(method = "lm", se = FALSE, colour = "firebrick") +
+  facet_wrap(~ pitch_type) +
+  labs(x = "Stuff+", y = "Pitching+",
+       title = "Stuff vs. stuff + command and situation, by pitch type")
+```
+
+## Does the grade mean anything? Reliability and prediction
+
+A grade is only useful if it (1) is **stable**, measuring something real about
+the pitcher rather than luck, and (2) **predicts** future results. Split each
+pitcher's games into alternating halves and compare.
+
+```{r}
+#| label: grade-validation
+halves <- graded |>
+  mutate(half = if_else(dense_rank(game_pk) %% 2 == 1, "A", "B"), .by = pitcher) |>
+  summarise(n = n(),
+            stuff = -mean(xrv_stuff, na.rm = TRUE),
+            pitching = -mean(xrv_pitching, na.rm = TRUE),
+            actual = -mean(delta_run_exp, na.rm = TRUE),
+            .by = c(pitcher, pitch_type, half)) |>
+  filter(n >= 50) |>
+  pivot_wider(names_from = half, values_from = c(n, stuff, pitching, actual)) |>
+  drop_na()
+
+tibble(
+  measure = c("Stuff (xRV, stuff models)", "Pitching (xRV, full models)", "Actual run value"),
+  `stable: half A vs half B` = c(cor(halves$stuff_A, halves$stuff_B),
+                                 cor(halves$pitching_A, halves$pitching_B),
+                                 cor(halves$actual_A, halves$actual_B)),
+  `predicts: half A vs actual in half B` = c(cor(halves$stuff_A, halves$actual_B),
+                                             cor(halves$pitching_A, halves$actual_B),
+                                             cor(halves$actual_A, halves$actual_B))
+)
+```
+
+This table is the payoff of the whole book. Actual run value is noisy: one
+half of a pitcher's season barely predicts the other. The model-based grades
+should be far more **stable**, and if they also predict next-half results
+**better than actual results do**, the models have captured real skill that
+the outcomes alone hide.
+
+# Checklist and next steps
+
+**The workflow, in order**
+
+1. Define each model's rows, target and loss in one place.
+2. Split by the unit that leaks (here, pitcher). Hold out a test set and leave it alone.
+3. Beat a simple baseline before anything else.
+4. Train with a validation set and early stopping; read the learning curve.
+5. Cross-validate with grouped folds; tune with random search at high `eta`.
+6. Refit at low `eta`; evaluate once on test, including calibration by subgroup.
+7. Explain with permutation importance and SHAP, not just gain.
+8. Add constraints where you know the answer's shape.
+9. Combine probabilities with run values; validate the grade for stability and prediction.
+
+**Where to take it next**
+
+- **More seasons.** Train on 2020–2025 and test on 2026, the only honest test
+  of predicting the future. Consider `xgb.QuantileDMatrix()` for memory.
+- **Separate models per pitch group.** Fastballs, breaking balls and
+  offspeed behave differently; per-group models sometimes beat one big one.
+- **Batter quality.** Add the batter's swing and whiff tendencies to the full
+  models to separate the pitcher's credit from the matchup.
+- **Location-adjusted VAA** in the stuff set (see Chapter 2).
+- **Uncertainty.** Bootstrap the grade (resample pitches) to put intervals
+  on Stuff+.

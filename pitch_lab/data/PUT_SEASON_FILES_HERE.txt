@@ -1,0 +1,1 @@
+Put statcast_2015.rds ... statcast_2026.rds here (built by statcast_pitch_quality_data.R).

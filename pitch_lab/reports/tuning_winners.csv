@@ -1,0 +1,6 @@
+component,segment,candidate,cv_score,max_depth,min_child_weight,subsample,colsample_bytree,lambda,alpha,gamma,pitcher_cap,pitchers_per_leaf,vs_preset
+called_strike,all,41,0.5625343956917774,6,NA,NA,NA,NA,NA,NA,3000,4,-2.2684230044134335e-4
+in_play,all,61,0.680989600890015,8,NA,NA,NA,NA,NA,NA,3000,4,-4.084763189046159e-4
+swing,all,1,0.6566108590028011,6,50,0.8,0.8,1,0,0,NA,NA,0
+whiff,all,60,0.5213231283353059,8,NA,NA,NA,NA,NA,NA,3000,3,-6.743814894841771e-4
+xwoba,all,20,0.3774676155282643,4,NA,NA,NA,NA,NA,NA,3000,3,-5.311114656113558e-4

@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pitcher leaderboard</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0b1726);--ink:light-dark(#10223a,#e8eef6);--mute:light-dark(#55667d,#9fb0c6);--sky:light-dark(#4fb3e8,#1d5f8a);--zone:light-dark(#eef6fc,#122338);--line:light-dark(#d5e2ee,#24384f);--or:#ff7a1a;--good:light-dark(#d9480f,#ff8a4c);--bad:light-dark(#1c64c4,#6aa7ff)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 Inter,system-ui,sans-serif}
+h1{font:700 clamp(28px,4vw,40px)/1.1 Outfit,Inter,sans-serif;margin:0 0 6px}
+.band{padding:22px max(4vw,16px)}
+.top{background:var(--sky);color:light-dark(#0b1726,#f1f6fb)}
+.top p{margin:0;max-width:90ch;font-size:15px}
+.controls{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:end;padding:14px max(4vw,16px);background:var(--zone);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:3}
+label{display:grid;gap:3px;font-size:13px;color:var(--mute);font-weight:600}
+input,select{font:16px Inter,sans-serif;min-height:40px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink)}
+input[type=search]{width:min(260px,70vw)}input[type=number]{width:90px}
+.tabs{display:flex;flex-wrap:wrap;gap:6px}
+.tabs button,.pager button{font:600 14px Inter,sans-serif;min-height:40px;padding:0 14px;border-radius:99px;border:1px solid var(--line);background:var(--bg);color:var(--ink);cursor:pointer}
+.tabs button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+button:focus-visible,input:focus-visible,select:focus-visible,th:focus-visible{outline:2px solid var(--or);outline-offset:2px}
+.wrap{overflow-x:auto;padding:0 max(4vw,16px)}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;margin:10px 0}
+th,td{padding:6px 9px;text-align:right;border-bottom:1px solid var(--line);white-space:nowrap}
+th{font:600 12.5px/1.2 Inter,sans-serif;color:var(--mute);cursor:pointer;user-select:none;vertical-align:bottom;white-space:normal;min-width:62px}
+th:hover{color:var(--ink)}th[aria-sort=ascending]::after{content:" ▲";font-size:10px}th[aria-sort=descending]::after{content:" ▼";font-size:10px}
+th.l,td.l{text-align:left}
+th.g{border-top:3px solid var(--line)}th.ours{border-top-color:var(--or)}th.fg{border-top-color:var(--ink)}th.res{border-top-color:var(--sky)}
+td.name{font-weight:600}
+td.num{font-weight:500}
+.foot{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:6px max(4vw,16px) 30px;color:var(--mute);font-size:14px}
+.pager{display:flex;gap:6px}
+.key{font-size:13px;color:var(--mute);padding:8px max(4vw,16px) 0}
+.key b{font-weight:600;color:var(--ink)}
+@media(max-width:600px){th,td{padding:5px 6px;font-size:13px}}
+</style>
+</head>
+<body>
+<header class="band top">
+<h1>Pitcher leaderboard</h1>
+<p id="about">Every pitcher-season, 2020-2026: our two honest grades next to FanGraphs and PitchingBot.</p>
+</header>
+
+<div class="controls">
+<label>Split by<select id="split"><option value="pitcher">Whole pitcher</option><option value="pitch">By pitch</option></select></label>
+<label id="ptwrap" hidden>Pitch<select id="pt"><option value="">All pitches</option></select></label>
+<label>Search pitcher<input type="search" id="q" placeholder="e.g. Skenes"></label>
+<label>Season<select id="season"><option value="">All</option></select></label>
+<label>Min IP<input type="number" id="minip" value="30" min="0" step="10"></label>
+<label>Min pitches<input type="number" id="minp" value="0" min="0" step="100"></label>
+<div style="display:grid;gap:3px"><span style="font-size:13px;color:var(--mute);font-weight:600">Columns</span>
+<div class="tabs" id="tabs">
+<button data-v="overview" aria-pressed="true">Overview</button>
+<button data-v="nl">No-location model pieces</button>
+<button data-v="full">Full model pieces</button>
+<button data-v="fg">FanGraphs &amp; PitchingBot</button>
+<button data-v="res">Results</button>
+<button data-v="all">Everything</button>
+</div></div>
+</div>
+
+<p class="key" id="key"></p>
+
+<div class="wrap"><table id="t"><thead></thead><tbody></tbody></table></div>
+<div class="foot"><span id="count"></span><div class="pager"><button id="prev">Previous</button><button id="next">Next</button></div><span id="page"></span></div>
+
+<script>
+{
+const ROWS=/*DATA*/null;
+const PITCH_COLS=/*PITCHES*/null;
+const INFO=/*INFO*/null;
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// The by-pitch data arrives column by column (smaller file): turn it into rows
+const PITCH_ROWS=(()=>{ if(!PITCH_COLS)return []; const ks=Object.keys(PITCH_COLS), n=ks.length?PITCH_COLS[ks[0]].length:0;
+  return Array.from({length:n},(_,i)=>Object.fromEntries(ks.map(k=>[k,PITCH_COLS[k][i]]))); })();
+const PITCH_NAMES={FA:'Four-seam',SI:'Sinker',FC:'Cutter',SL:'Slider',CU:'Curveball',KC:'Knuckle curve',CH:'Changeup',FS:'Splitter',FO:'Forkball'};
+
+// key, header, group, kind: text | plus (higher better) | minus (lower better) | num
+const C={
+  game_year:['Season','id','num'], name:['Pitcher','id','text'], team:['Team','id','text'], pitch_type:['Pitch','id','text'],
+  ip:['IP','res','num'], nl_pitches:['Pitches','res','num'], statcast_pitches:['Pitches (Statcast)','res','num'], usage:['Usage % (Statcast)','res','num'],
+  nl_grade:['Ours: no-location','ours','plus'], full_grade:['Ours: full','ours','plus'],
+  nl_grade_mix:['Ours: no-location, mix-adjusted','ours','plus'], full_grade_mix:['Ours: full, mix-adjusted','ours','plus'],
+  nl_swing:['Swing','ours','plus'], nl_called_strike:['Called strike','ours','plus'], nl_whiff:['Whiff','ours','plus'], nl_in_play:['In play (fewer)','ours','plus'], nl_contact:['Contact quality (weaker)','ours','plus'], nl_runs:['Expected runs saved /100 pitches','ours','num'],
+  full_swing:['Swing','ours','plus'], full_called_strike:['Called strike','ours','plus'], full_whiff:['Whiff','ours','plus'], full_in_play:['In play (fewer)','ours','plus'], full_contact:['Contact quality (weaker)','ours','plus'], full_runs:['Expected runs saved /100 pitches','ours','num'],
+  stuff_plus:['Stuff+','fg','plus'], location_plus:['Location+','fg','plus'], pitching_plus:['Pitching+','fg','plus'],
+  bot_stf:['botStf','fg','plus'], bot_cmd:['botCmd','fg','plus'], bot_ovr:['botOvr','fg','plus'],
+  act_runs:['Actual runs saved /100 pitches','res','num'],
+  era_minus:['ERA-','res','minus'], fip_minus:['FIP-','res','minus'], xfip_minus:['xFIP-','res','minus'], k_pct:['K%','res','num'], bb_pct:['BB%','res','num']
+};
+// Column sets for each tab. By pitch: the pitch and its usage come after the
+// team, the mix-adjusted grades and pitcher-only results drop out.
+const V_PITCHER={
+  overview:['game_year','name','team','ip','nl_grade','stuff_plus','bot_stf','full_grade','pitching_plus','bot_ovr','era_minus','fip_minus'],
+  nl:['game_year','name','team','nl_pitches','nl_grade','nl_grade_mix','nl_swing','nl_called_strike','nl_whiff','nl_in_play','nl_contact','nl_runs','stuff_plus'],
+  full:['game_year','name','team','nl_pitches','full_grade','full_grade_mix','full_swing','full_called_strike','full_whiff','full_in_play','full_contact','full_runs','pitching_plus'],
+  fg:['game_year','name','team','ip','nl_grade','stuff_plus','bot_stf','full_grade','location_plus','bot_cmd','pitching_plus','bot_ovr'],
+  res:['game_year','name','team','ip','nl_pitches','era_minus','fip_minus','xfip_minus','k_pct','bb_pct','act_runs','nl_grade','full_grade'],
+};
+V_PITCHER.all=Object.keys(C).filter(k=>!['pitch_type','usage','statcast_pitches'].includes(k));
+const PITCH_ONLY_OUT=['nl_pitches','ip','era_minus','fip_minus','xfip_minus','k_pct','bb_pct','nl_grade_mix','full_grade_mix'];
+const V_PITCH={
+  overview:['game_year','name','team','pitch_type','usage','statcast_pitches','nl_grade','stuff_plus','bot_stf','full_grade','pitching_plus','bot_ovr'],
+  nl:['game_year','name','team','pitch_type','usage','statcast_pitches','nl_grade','nl_swing','nl_called_strike','nl_whiff','nl_in_play','nl_contact','nl_runs','stuff_plus'],
+  full:['game_year','name','team','pitch_type','usage','statcast_pitches','full_grade','full_swing','full_called_strike','full_whiff','full_in_play','full_contact','full_runs','pitching_plus'],
+  fg:['game_year','name','team','pitch_type','usage','statcast_pitches','nl_grade','stuff_plus','bot_stf','full_grade','location_plus','bot_cmd','pitching_plus','bot_ovr'],
+  res:['game_year','name','team','pitch_type','usage','statcast_pitches','act_runs','nl_runs','full_runs','nl_grade','full_grade'],
+};
+V_PITCH.all=Object.keys(C).filter(k=>!PITCH_ONLY_OUT.includes(k));
+const label=k=>k.startsWith('nl_')&&!/grade/.test(k)&&k!=='nl_pitches'?'No-loc: '+C[k][0]:k.startsWith('full_')&&!/grade/.test(k)?'Full: '+C[k][0]:C[k][0];
+
+let split='pitcher', view='overview', sortKey='nl_grade', dir=-1, page=0; const PER=50;
+const $=id=>document.getElementById(id);
+const DATA=()=>split==='pitch'?PITCH_ROWS:ROWS;
+const VIEWS=()=>split==='pitch'?V_PITCH:V_PITCHER;
+
+if(INFO){$('about').textContent=`Every pitcher-season, 2020-2026: our two honest grades next to FanGraphs and PitchingBot. Built ${INFO.built} from ${INFO.runs.join(' and ')}. Our grades need at least ${INFO.min_pitches} pitches for a pitcher, ${INFO.min_pitches_by_pitch??50} for one pitch.`}
+[...new Set(ROWS.map(r=>r.game_year))].filter(Boolean).sort((a,b)=>b-a).forEach(y=>$('season').insertAdjacentHTML('beforeend',`<option>${y}</option>`));
+Object.keys(PITCH_NAMES).filter(p=>PITCH_ROWS.some(r=>r.pitch_type===p)).forEach(p=>$('pt').insertAdjacentHTML('beforeend',`<option value="${p}">${PITCH_NAMES[p]}</option>`));
+if(!PITCH_ROWS.length){$('split').disabled=true;$('split').title='Rebuild with build_pitcher_leaderboard() to get by-pitch rows';}
+
+function keyText(){
+  const common=`PitchingBot uses its own scale. "Ours" are honest grades: every pitcher graded by models that never saw him. Click any column to sort.`;
+  $('key').innerHTML=split==='pitch'
+    ?`<b>How to read it (by pitch):</b> one row per pitch a pitcher threw that season. Our grades compare the pitch with pitches of the same type (100 = an average slider, for sliders; 10 points = one standard deviation), and colors compare it with the same pitch type in that column (30+ IP pitchers): orange = better than typical, blue = worse. Pitch types are grouped the way FanGraphs groups them (sweepers and slurves count as sliders). Min IP uses the pitcher's season innings. Pitches and usage are Statcast's count for that pitch; FanGraphs labels some pitches differently (a fastball Statcast calls a sinker can be a four-seamer on FanGraphs), so set Min pitches to 0 to see pitches only FanGraphs grades, with Statcast's count next to them (0 = Statcast never labels it that way). ${common}`
+    :`<b>How to read it:</b> our grades and FanGraphs' are on a 100 scale (100 = average, higher = better; ours: 10 points = one standard deviation). Colors compare each value with everyone else in that column (pitcher-seasons with 30+ IP), so every grade is judged on its own scale: orange = better than typical, blue = worse. For ERA-, FIP-, xFIP- and BB%, lower is better. ${common}`;
+}
+
+// Mean and spread of each column over pitcher-seasons with 30+ IP.
+// By pitch, separately for each pitch type (a slider is compared with sliders).
+const dirOf=k=>{const kind=C[k][2]; if(kind==='plus')return 1; if(kind==='minus')return -1;
+  if(k==='k_pct'||k.endsWith('runs'))return 1; if(k==='bb_pct')return -1; return 0;};
+function stats(pool){ const out={};
+  Object.keys(C).forEach(k=>{const d=dirOf(k); if(!d)return;
+    const v=pool.map(r=>r[k]).filter(x=>x!=null); if(v.length<10)return;
+    const m=v.reduce((a,b)=>a+b,0)/v.length;
+    const sd=Math.sqrt(v.reduce((a,b)=>a+(b-m)**2,0)/v.length)||1;
+    out[k]={m,sd,d};}); return out; }
+const STAT=stats(ROWS.filter(r=>(r.ip??0)>=30));
+const STAT_PITCH={};
+Object.keys(PITCH_NAMES).forEach(p=>{STAT_PITCH[p]=stats(PITCH_ROWS.filter(r=>r.pitch_type===p&&(r.ip??0)>=30));});
+function tint(k,v,row){
+  const s=split==='pitch'?(STAT_PITCH[row.pitch_type]||{})[k]:STAT[k]; if(v==null||!s)return '';
+  let z=(v-s.m)/s.sd*s.d; z=Math.max(-2,Math.min(2,z));
+  const a=Math.abs(z)/2*0.5; if(a<0.04)return '';
+  return `background:color-mix(in srgb, ${z>0?'var(--good)':'var(--bad)'} ${Math.round(a*100)}%, transparent)`;
+}
+function fmt(k,v){ if(v==null)return '–'; if(k==='pitch_type')return PITCH_NAMES[v]||v;
+  return C[k][2]==='num'&&k.endsWith('runs')?v.toFixed(2):String(v); }
+
+function rows(){
+  const q=$('q').value.trim().toLowerCase(), s=$('season').value, mi=+$('minip').value||0, mp=+$('minp').value||0, pt=split==='pitch'?$('pt').value:'';
+  let r=DATA().filter(x=>(!q||String(x.name||'').toLowerCase().includes(q))&&(!s||String(x.game_year)===s)&&((x.ip??0)>=mi)&&(((split==='pitch'?x.statcast_pitches:x.nl_pitches)??0)>=mp)&&(!pt||x.pitch_type===pt));
+  const text=C[sortKey][2]==='text';
+  r.sort((a,b)=>{const x=a[sortKey],y=b[sortKey];
+    if(x==null&&y==null)return 0;if(x==null)return 1;if(y==null)return -1;
+    return (text?String(x).localeCompare(String(y)):x-y)*dir;});
+  return r;
+}
+function draw(){
+  const cols=VIEWS()[view], r=rows(), pages=Math.max(1,Math.ceil(r.length/PER));
+  page=Math.min(page,pages-1);
+  $('t').tHead.innerHTML='<tr>'+cols.map(k=>`<th tabindex="0" data-k="${k}" class="g ${C[k][1]} ${C[k][2]==='text'?'l':''}" ${k===sortKey?`aria-sort="${dir>0?'ascending':'descending'}"`:''}>${esc(label(k))}</th>`).join('')+'</tr>';
+  $('t').tBodies[0].innerHTML=r.slice(page*PER,(page+1)*PER).map(x=>'<tr>'+cols.map(k=>{
+    const v=x[k],kind=C[k][2];
+    return `<td class="${kind==='text'?'l':'num'} ${k==='name'?'name':''}" style="${tint(k,v,x)}">${esc(fmt(k,v))}</td>`;}).join('')+'</tr>').join('');
+  $('count').textContent=`${r.length.toLocaleString()} ${split==='pitch'?'pitches (pitcher-season-pitch rows)':'pitcher-seasons'}`;
+  $('page').textContent=`Page ${page+1} of ${pages}`;
+  $('prev').disabled=page===0; $('next').disabled=page>=pages-1;
+}
+$('t').tHead.addEventListener('click',e=>{const th=e.target.closest('th');if(!th)return;const k=th.dataset.k;
+  if(k===sortKey)dir=-dir;else{sortKey=k;dir=C[k][2]==='text'||C[k][2]==='minus'?1:-1;} page=0;draw();});
+$('t').tHead.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();e.target.click()}});
+function keepSort(){ if(!VIEWS()[view].includes(sortKey)){sortKey=VIEWS()[view].find(k=>C[k][1]==='ours')||'game_year';dir=-1;} }
+$('tabs').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;view=b.dataset.v;
+  $('tabs').querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b));
+  keepSort(); draw();});
+$('split').addEventListener('change',()=>{split=$('split').value; $('ptwrap').hidden=split!=='pitch';
+  $('minp').step=split==='pitch'?25:100;
+  // by pitch, hide pitches thrown too rarely to grade unless asked (set Min pitches to 0)
+  $('minp').value=split==='pitch'?(INFO?.min_pitches_by_pitch??50):0; keepSort(); keyText(); page=0; draw();});
+['q','season','minip','minp','pt'].forEach(id=>$(id).addEventListener('input',()=>{page=0;draw();}));
+$('prev').addEventListener('click',()=>{page--;draw();window.scrollTo(0,0)});
+$('next').addEventListener('click',()=>{page++;draw();window.scrollTo(0,0)});
+addEventListener('claude:export',e=>e.detail.setRows('#t',rows().map(x=>Object.fromEntries(VIEWS()[view].map(k=>[label(k),fmt(k,x[k])])))));
+keyText(); draw();
+}
+</script>
+</body>
+</html>

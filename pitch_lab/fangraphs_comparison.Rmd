@@ -1,0 +1,1663 @@
+---
+title: "Our pitch grades vs. FanGraphs Stuff+ / Pitching+ and PitchingBot"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 1
+    theme: cosmo
+params:
+  # Rebuild with build_reports() after source("lab.R"); it writes reports/fangraphs_comparison.html.
+  # Every finished run with this setup is included, older versions too:
+  seasons: "2020-2026"                   # trained AND scored on these seasons
+  folds: 20                              # pitcher folds
+  mode: "all"                            # "all" (quick and full runs together), "quick" or "full"
+  fangraphs_file: "extra_data/fangraphs_data.csv"
+  min_ip: 30                             # min innings for overall comparisons
+  min_pitches_overall: 200               # min pitches for our overall grade
+  min_pitches_pitch: 100                 # min pitches of a pitch type, in BOTH seasons
+  # Section 7, career-length test:
+  career_breaks: [2, 4, 7]               # top of each career bucket, in seasons: 2 | 3-4 | 5-7
+  career_reps: 500                       # resamples behind each 90% range (more = steadier, slower)
+  career_mode: "full"                    # use the "full" or "quick" runs
+  career_reference_stuff: ""             # honest model for Stuff+/botStf ("" = automatic)
+  career_reference_location: ""          # honest model for Pitching+/botOvr ("" = automatic)
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.width = 10, fig.height = 5)
+
+# Knitting starts a fresh R session: load the lab if it isn't loaded
+if (!exists("run_catalog", mode = "function")) {
+  suppressPackageStartupMessages({
+    library(tidyverse)
+    library(xgboost)
+  })
+  for (file in sort(list.files("R", pattern = "\\.R$", full.names = TRUE))) source(file)
+  if (file.exists("my_tests.R")) source("my_tests.R")
+  source("experiments.R")
+}
+
+# ---- Our models: every finished run on the comparison setup ------------------
+# Any completed run in this mode that trained AND scored params$seasons with
+# params$folds pitcher folds is included, old versions too. Old versions stay
+# on disk (in runs/) until clean_old_runs(delete = TRUE) removes them, so
+# every change you make shows up here next to the versions before it.
+location_columns <- c("plate_x_batter", "plate_z", "plate_z_norm", "x_edge_dist",
+                      "inside_half", "zone_dist")
+category_of <- function(features) {
+  if (any(features %in% location_columns)) "stuff_location" else "stuff"
+}
+# The parts of a config that change the model (not its name or tests)
+core_config <- function(config) {
+  config[setdiff(names(config), c("name", "description", "tests", "mode"))]
+}
+on_setup <- function(config) {
+  describe_seasons(config$train_seasons) == params$seasons &&
+    describe_seasons(config$test_seasons) == params$seasons &&
+    # honest runs on this setup, plus the deliberately leaky diagnostics:
+    # season-fold runs and in-sample runs (trained on every pitcher they grade)
+    (folds_of(config) == params$folds || isTRUE(config$season_folds) || is_in_sample(config))
+}
+is_in_sample <- function(config) {
+  folds_of(config) == 1 && !isTRUE(config$season_folds) && isTRUE(config$pitcher_holdout == 0)
+}
+
+report_mode <- params$mode   # (the catalog has its own `params` column)
+report_modes <- if (report_mode == "all") names(lab$modes) else report_mode
+our_models <- run_catalog() |>
+  filter(mode %in% report_modes) |>
+  mutate(config = map(run_id, function(id) readRDS(file.path(run_folder(id), "config.rds"))),
+         info   = map(run_id, function(id) readRDS(file.path(run_folder(id), "info.rds")))) |>
+  filter(map_lgl(config, on_setup)) |>
+  mutate(features = map(info, "features_used"),
+         category = map_chr(features, category_of),
+         # same model in quick and full mode = two different runs
+         core_id  = map_chr(config, function(cfg) rlang::hash(list(core_config(cfg), cfg$mode)))) |>
+  # the same model saved under two names counts once (current version first)
+  arrange(desc(current), desc(created)) |>
+  distinct(core_id, .keep_all = TRUE)
+
+if (nrow(our_models) == 0) {
+  stop("No finished ", paste(report_modes, collapse = "/"), " runs trained and scored on ", params$seasons, " with ",
+       params$folds, " pitcher folds. Run e.g. run_experiment(\"all_seasons_20_folds\", \"",
+       report_modes[1], "\") first.", call. = FALSE)
+}
+
+# Each version is described by how its features differ from the main version
+# of the same kind of model: the lab's default features for the full model,
+# and the current no-location experiment for the no-location model.
+setup_experiment_features <- names(experiments) |>
+  keep(function(n) on_setup(get_experiment(n))) |>
+  map(function(n) resolve_features(get_experiment(n)$features))
+current_features <- list(
+  stuff_location = resolve_features(default_experiment$features),
+  stuff = keep(setup_experiment_features, function(f) category_of(f) == "stuff") |>
+    first() %||% character()
+)
+# "" = the main version; "test: ..." = another current experiment;
+# "old, <date>: ..." = a version from before the features changed
+# Feature columns in plain words: a whole feature group becomes its name
+# ("break vs. expected break"), anything else stays a column name
+feature_words <- function(columns) {
+  group_words <- c(
+    break_vs_expected = "break vs. expected break", count = "the count",
+    handedness = "batter handedness", location = "old location (plate_x_batter, plate_z)",
+    location_edges = "zone-edge location", location_norm = "plate_x_batter location",
+    zone_distance = "zone distance", fastball_diffs = "fastball differences"
+  )
+  words <- character()
+  for (group in names(group_words)) {
+    members <- feature_groups[[group]]
+    if (length(members) > 0 && all(members %in% columns)) {
+      words <- c(words, group_words[[group]])
+      columns <- setdiff(columns, members)
+    }
+  }
+  paste(c(words, columns), collapse = " + ")
+}
+
+version_note <- function(features, category, current, created) {
+  reference <- current_features[[category]]
+  added   <- setdiff(features, reference)
+  removed <- setdiff(reference, features)
+  change <- case_when(
+    length(added) > 0 && length(removed) > 0 ~
+      paste0("uses ", feature_words(added), " instead of ", feature_words(removed)),
+    length(added) > 0   ~ paste0("adds ", feature_words(added)),
+    length(removed) > 0 ~ paste0("drops ", feature_words(removed)),
+    .default = "same features, other settings"
+  )
+  if (current && change == "same features, other settings" &&
+      length(added) == 0 && length(removed) == 0) return("")
+  if (current) return(paste0("test: ", change))
+  paste0("old, ", format(created, "%b %d"), ": ", change)
+}
+
+our_models <- our_models |>
+  arrange(desc(category), desc(current), desc(created)) |>
+  mutate(key     = paste0("m", row_number()),
+         pipeline = map_chr(config, "pipeline"),
+         # how much of the pitcher the model saw: "honest" (nothing), "LEAKY" (his
+         # other seasons), "IN-SAMPLE" (every season, the graded one included)
+         leak    = map_chr(config, function(cfg) {
+           if (isTRUE(cfg$season_folds)) "LEAKY" else if (is_in_sample(cfg)) "IN-SAMPLE" else "honest"
+         }),
+         leaky   = leak != "honest",
+         pure    = map_lgl(features, function(f) !any(c("balls", "strikes") %in% f)),
+         base    = paste0(case_when(category == "stuff" & pure ~ "Pure stuff model",
+                                    category == "stuff" ~ "No-location model",
+                                    .default = "Full model"),
+                          case_when(pipeline == "direct" ~ ", run-value target",
+                                    pipeline == "chain_rv" ~ ", run value on contact",
+                                    .default = ""),
+                          if_else(map_chr(config, "structure") == "by_pitch_group",
+                                  ", separate models by pitch group", ""),
+                          map_chr(config, function(cfg) {
+                            tags <- character()
+                            if (!is.null(cfg$tuning) && cfg$tuning != "none") tags <- "tuned"
+                            if (is.list(cfg$params)) {
+                              if (!is.null(cfg$params$pitcher_cap)) tags <- c(tags, "pitcher rule")
+                              depth <- cfg$params$max_depth
+                              if (!is.null(depth) && depth != param_presets$default$max_depth) {
+                                tags <- c(tags, paste("depth", depth))
+                              }
+                            }
+                            if (length(tags) == 0) "" else paste0(", ", paste(tags, collapse = ", "))
+                          }),
+                          case_when(leak == "LEAKY" ~ ", LEAKY (season folds)",
+                                    leak == "IN-SAMPLE" ~ ", IN-SAMPLE (trained on everyone)",
+                                    .default = "")),
+         version = pmap_chr(list(features, category, current, created), version_note),
+         # with several modes in one report, every version says which mode it ran in
+         version = if (length(report_modes) > 1) {
+           paste0(mode, ": ", if_else(version == "", "current", version))
+         } else version,
+         label   = paste0(base, if_else(version == "", "", paste0(" [", version, "]"))))
+
+show_table <- function(df, digits = 3) {
+  df |>
+    mutate(across(where(is.numeric), function(x) round(x, digits))) |>
+    knitr::kable()
+}
+
+# Pearson correlation, optionally weighted (e.g. by innings)
+cor_w <- function(x, y, w = NULL) {
+  if (is.null(w)) w <- rep(1, length(x))
+  ok <- !is.na(x) & !is.na(y) & !is.na(w)
+  x <- x[ok]; y <- y[ok]; w <- w[ok] / sum(w[ok])
+  if (length(x) < 10) return(NA_real_)
+  mx <- sum(w * x); my <- sum(w * y)
+  sum(w * (x - mx) * (y - my)) / sqrt(sum(w * (x - mx)^2) * sum(w * (y - my)^2))
+}
+```
+
+```{r compute, include = FALSE}
+# ============================================================================
+# Everything is computed here; the sections below only display it.
+# ============================================================================
+
+# ---- The grades being compared ----------------------------------------------
+# category: which grades compete with each other. Grades are only ranked
+# against grades built from the same kind of information.
+# Our grades: each run gives two (all pitches, and mix-adjusted)
+ours_info <- our_models |>
+  transmute(key, mix_key = paste0(key, "_mix"), base, version, category) |>
+  pivot_longer(c(key, mix_key), names_to = "kind", values_to = "key") |>
+  transmute(key,
+            name     = if_else(kind == "key", base, paste0(base, ", mix-adjusted")),
+            version  = if_else(version == "", "current", version),
+            source   = "Ours",
+            measures = if_else(category == "stuff", "stuff", "stuff + location"),
+            category)
+
+grade_info <- bind_rows(ours_info, tribble(
+  ~key,                 ~name,                              ~source,       ~measures,          ~category,
+  "stuff_plus",         "Stuff+",                           "FanGraphs",   "stuff",            "stuff",
+  "location_plus",      "Location+",                        "FanGraphs",   "location",         "location",
+  "pitching_plus",      "Pitching+",                        "FanGraphs",   "stuff + location", "stuff_location",
+  "bot_stf",            "botStf",                           "PitchingBot", "stuff",            "stuff",
+  "bot_cmd",            "botCmd",                           "PitchingBot", "command",          "location",
+  "bot_ovr",            "botOvr",                           "PitchingBot", "stuff + command",  "stuff_location"
+))
+categories <- c(stuff = "Stuff-only grades", stuff_location = "Stuff + location grades",
+                location = "Location / command grades")
+
+# For sentences: "Ours: full model", "Stuff+ (FanGraphs)"
+label_of <- function(key) {
+  i <- match(key, grade_info$key)
+  old <- !is.na(grade_info$version[i]) & str_starts(grade_info$version[i], "old")
+  if_else(grade_info$source[i] == "Ours",
+          paste0("Ours: ", str_to_lower(str_sub(grade_info$name[i], 1, 1)), str_sub(grade_info$name[i], 2),
+                 if_else(old, paste0(" [", grade_info$version[i], "]"), "")),
+          paste0(grade_info$name[i], " (", grade_info$source[i], ")"))
+}
+
+# One sentence: who's best in a column, and where our best grade lands
+headline <- function(df, column, category) {
+  d <- df |>
+    filter(key %in% grade_info$key[grade_info$category == category], !is.na(.data[[column]])) |>
+    arrange(desc(.data[[column]])) |>
+    mutate(rank = row_number())
+  top  <- d[1, ]
+  ours <- d |> filter(key %in% grade_info$key[grade_info$source == "Ours"]) |> slice(1)
+  if (nrow(ours) == 0) {
+    return(sprintf("**%s** is best (%.2f).", label_of(top$key), top[[column]]))
+  }
+  if (ours$key == top$key) {
+    runner_up <- d[2, ]
+    return(sprintf("**%s** is best (%.2f), ahead of %s (%.2f).",
+                   label_of(top$key), top[[column]], label_of(runner_up$key), runner_up[[column]]))
+  }
+  sprintf("**%s** is best (%.2f). Our best is **%s** at %.2f, #%d of %d.",
+          label_of(top$key), top[[column]], label_of(ours$key), ours[[column]],
+          ours$rank, nrow(d))
+}
+
+# Green box with one headline per category
+answer_box <- function(df, column, extra = "") {
+  lines <- map_chr(names(categories), function(k) {
+    paste0("- **", categories[[k]], ":** ", headline(df, column, k))
+  })
+  cat('\n\n::: {.answer}\n\n', paste(lines, collapse = "\n"),
+      if (nzchar(extra)) paste0("\n\n", extra), '\n\n:::\n\n', sep = "")
+}
+
+# One tab per category; show(category) prints that tab's content.
+# Use at the END of a section: everything after it lands in the last tab.
+# `what`: one sentence on what the table shows, printed above the tabs.
+category_tabs <- function(show, what, level = 2) {
+  cat("\n\n", strrep("#", level), " Leaderboard {.tabset .tabset-pills}\n\n", sep = "")
+  cat(what, "Pick a group of grades to compare. Grades are only ranked within their group.\n\n")
+  for (k in names(categories)) {
+    cat("\n\n", strrep("#", level + 1), " ", categories[[k]], "\n\n", sep = "")
+    # one entry per grade, with how many versions of ours are in the table
+    in_group <- grade_info |>
+      filter(category == k, !str_detect(name, "mix-adjusted")) |>
+      count(name, source, sort = FALSE, name = "versions") |>
+      mutate(text = if_else(source == "Ours",
+                            paste0("ours: ", str_to_lower(name),
+                                   if_else(versions > 1, paste0(" (", versions, " versions)"), "")),
+                            paste0(name, " (", source, ")")))
+    cat("**Comparing:** ", paste(in_group$text, collapse = ", "), ".", sep = "")
+    if (k == "location") {
+      cat(" We don't have a location-only grade, so this is just FanGraphs' and",
+          "PitchingBot's command grades side by side, for reference.")
+    }
+    cat("\n\n")
+    show(k)
+  }
+  cat("\n\n")
+}
+
+# "This season's FIP-" -> "this season's FIP-" for use mid-sentence
+lower_first <- function(x) paste0(str_to_lower(str_sub(x, 1, 1)), str_sub(x, 2))
+
+# ---- Leaderboard tables -------------------------------------------------------
+# A sortable HTML table (click a column header to sort). Each number cell is
+# shaded green by how good it is within its column and shows its rank there.
+# `columns`: c("Header" = "column_name"); the table starts sorted by `sort_by`
+# (default: the last column).
+# `benchmarks`: optional rows (name + the same columns) shown in grey, unranked.
+shade_ramp <- colorRamp(c("#ffffff", "#c7e9c0", "#74c476"))
+
+leaderboard <- function(data, columns, category, benchmarks = NULL, digits = 3,
+                        sort_by = columns[[length(columns)]], plain = character()) {
+  rows <- data |>
+    select(key, all_of(unname(columns))) |>
+    filter(key %in% grade_info$key[grade_info$category == category]) |>
+    left_join(grade_info, by = "key") |>
+    mutate(benchmark = FALSE)
+  if (!is.null(benchmarks)) {
+    rows <- bind_rows(rows, mutate(benchmarks, key = "benchmark", source = "Benchmark",
+                                   measures = "actual stat", benchmark = TRUE))
+  }
+  rows <- arrange(rows, desc(.data[[sort_by]]))
+
+  number_cells <- map(columns, function(col) {
+    v      <- rows[[col]]
+    graded <- ifelse(rows$benchmark, NA, v)
+    rk     <- rank(-graded, na.last = "keep", ties.method = "min")
+    lo <- min(graded, na.rm = TRUE); hi <- max(graded, na.rm = TRUE)
+    share  <- pmin(pmax((v - lo) / max(hi - lo, 1e-9), 0), 1)
+    map_chr(seq_along(v), function(i) {
+      if (is.na(v[i])) return('<td class="num" data-v="">&ndash;</td>')
+      shown <- formatC(v[i], format = "f", digits = digits)
+      # benchmark rows and `plain` columns (where higher isn't better): no shade, no rank
+      if (rows$benchmark[i] || col %in% plain) {
+        return(sprintf('<td class="num" data-v="%.6f">%s</td>', v[i], shown))
+      }
+      colour <- rgb(shade_ramp(share[i]), maxColorValue = 255)
+      sprintf('<td class="num" data-v="%.6f" style="background:%s">%s <span class="rk">#%d</span></td>',
+              v[i], colour, shown, as.integer(rk[i]))
+    })
+  })
+
+  version <- htmltools::htmlEscape(coalesce(rows$version, ""))
+  body <- map_chr(seq_len(nrow(rows)), function(i) {
+    name <- htmltools::htmlEscape(rows$name[i])
+    row_class <- case_when(rows$benchmark[i] ~ "bench", rows$source[i] == "Ours" ~ "ours",
+                           .default = "")
+    paste0(
+      sprintf('<tr class="%s">', row_class),
+      sprintf('<td data-v="%s" class="name">%s</td>', name, name),
+      sprintf('<td data-v="%s" class="version">%s</td>', version[i], version[i]),
+      sprintf('<td data-v="%s"><span class="pill %s">%s</span></td>',
+              rows$source[i], str_to_lower(rows$source[i]), rows$source[i]),
+      paste(map_chr(number_cells, function(cells) cells[i]), collapse = ""),
+      "</tr>"
+    )
+  })
+
+  headers <- c("Grade", "Version", "Source", names(columns))
+  is_default <- c(FALSE, FALSE, FALSE, unname(columns) == sort_by)
+  head_html <- paste0(
+    sprintf('<th onclick="lbSort(this)"%s>%s</th>',
+            if_else(is_default, ' class="sorted" data-dir="desc"', ""),
+            htmltools::htmlEscape(headers)),
+    collapse = "")
+
+  # A ```{=html} block is passed through untouched by every pandoc version
+  cat('\n\n```{=html}\n<div class="lb-wrap"><table class="lb"><thead><tr>', head_html,
+      '</tr></thead><tbody>', paste(body, collapse = ""), '</tbody></table></div>\n```\n\n', sep = "")
+}
+
+# ---- FanGraphs --------------------------------------------------------------
+fangraphs_raw <- read_csv(params$fangraphs_file, show_col_types = FALSE,
+                          name_repair = "unique_quiet")
+
+# The export repeats some column names (Season, IP, botOvr, ...); readr adds
+# "...<position>" to repeats. Take the first copy of each.
+first_named <- function(df, name) {
+  hits <- names(df)[names(df) == name | startsWith(names(df), paste0(name, "..."))]
+  df[[hits[1]]]
+}
+
+# FanGraphs writes innings as 180.1 = 180 1/3, 180.2 = 180 2/3
+true_innings <- function(ip) floor(ip) + round((ip %% 1) * 10) / 3
+
+fangraphs <- tibble(
+  pitcher       = fangraphs_raw$MLBAMID,
+  season        = first_named(fangraphs_raw, "Season"),
+  name          = fangraphs_raw$Name,
+  ip            = true_innings(first_named(fangraphs_raw, "IP")),
+  era_minus     = fangraphs_raw$`ERA-`,
+  fip_minus     = fangraphs_raw$`FIP-`,
+  xfip_minus    = fangraphs_raw$`xFIP-`,
+  xera          = fangraphs_raw$xERA,
+  stuff_plus    = fangraphs_raw$`Stuff+`,
+  location_plus = fangraphs_raw$`Location+`,
+  pitching_plus = fangraphs_raw$`Pitching+`,
+  bot_stf       = first_named(fangraphs_raw, "botStf"),
+  bot_cmd       = first_named(fangraphs_raw, "botCmd"),
+  bot_ovr       = first_named(fangraphs_raw, "botOvr")
+) |>
+  filter(!is.na(pitcher)) |>
+  distinct(pitcher, season, .keep_all = TRUE) |>
+  # xERA- : xERA relative to that season's league xERA (innings-weighted), x100,
+  # so 100 = league average and lower = better, like ERA- / FIP-
+  mutate(xera_minus = 100 * xera / weighted.mean(xera, ip, na.rm = TRUE), .by = season)
+
+# ---- 1. Pitch level: same pitch, this year vs next ---------------------------
+to_fangraphs_type <- function(pitch_type) {
+  pitch_type <- as.character(pitch_type)
+  case_when(
+    pitch_type == "FF"                  ~ "FA",
+    pitch_type %in% c("SL", "ST", "SV") ~ "SL",
+    pitch_type %in% c("CU", "CS")       ~ "CU",
+    pitch_type %in% c("SI", "FC", "KC", "CH", "FS", "FO") ~ pitch_type,
+    .default = NA_character_
+  )
+}
+
+# Our pitch grade: expected runs saved per 100 pitches vs. the average pitch
+# of the same (FanGraphs) type that season
+pitch_grade_from <- function(r) {
+  r$predictions |>
+    filter(!is.na(xrv)) |>
+    mutate(fg_type = to_fangraphs_type(pitch_type)) |>
+    filter(!is.na(fg_type)) |>
+    mutate(xrv_vs_type = xrv - mean(xrv), .by = c(game_year, fg_type)) |>
+    summarise(pitches = n(), grade = -100 * mean(xrv_vs_type),
+              .by = c(game_year, pitcher, fg_type))
+}
+
+# One run at a time (prediction files are big), one column per run
+ours_pitch <- map(seq_len(nrow(our_models)), function(i) {
+  predictions <- readRDS(file.path(run_folder(our_models$run_id[i]), "predictions.rds"))
+  grades <- pitch_grade_from(list(predictions = predictions)) |>
+    rename(!!our_models$key[i] := grade)
+  if (i > 1) grades <- select(grades, -pitches)
+  grades
+}) |>
+  reduce(left_join, by = c("game_year", "pitcher", "fg_type"))
+
+pitch_grade_names <- c(
+  "Stf+" = "stuff_plus", "Loc+" = "location_plus", "Pit+" = "pitching_plus",
+  "botStf" = "bot_stf", "botCmd" = "bot_cmd", "botOvr" = "bot_ovr"
+)
+pitch_pattern <- "^(Stf\\+|Loc\\+|Pit\\+|botStf|botCmd|botOvr) (CH|CU|FA|SI|SL|KC|FC|FS|FO)$"
+
+fangraphs_pitch <- fangraphs_raw |>
+  mutate(pitcher = MLBAMID, season = first_named(fangraphs_raw, "Season")) |>
+  select(pitcher, season, matches(pitch_pattern)) |>
+  mutate(across(-c(pitcher, season), as.numeric)) |>
+  pivot_longer(-c(pitcher, season), names_to = c("grade", "fg_type"),
+               names_sep = " ", values_to = "value") |>
+  filter(!is.na(value), !is.na(pitcher)) |>
+  mutate(grade = pitch_grade_names[grade]) |>
+  distinct(pitcher, season, fg_type, grade, .keep_all = TRUE) |>
+  pivot_wider(names_from = grade, values_from = value)
+
+pitch_grades <- c(our_models$key, unname(pitch_grade_names))
+pitch_grades <- pitch_grades[pitch_grades %in% c(names(ours_pitch), names(fangraphs_pitch))]
+
+pitch_seasons <- ours_pitch |>
+  filter(pitches >= params$min_pitches_pitch) |>
+  inner_join(fangraphs_pitch, by = c("pitcher", "game_year" = "season", "fg_type"))
+
+pitch_pairs <- pitch_seasons |>
+  inner_join(
+    pitch_seasons |>
+      mutate(game_year = game_year - 1) |>
+      rename_with(function(x) paste0(x, "_next"), -c(pitcher, game_year, fg_type)),
+    by = c("pitcher", "game_year", "fg_type")
+  ) |>
+  # same sample for every grade
+  filter(if_all(all_of(c(pitch_grades, paste0(pitch_grades, "_next"))), function(v) !is.na(v)))
+
+# Correlations within each pitch type (they're graded on different scales)
+pitch_by_type <- map(pitch_grades, function(g) {
+  pitch_pairs |>
+    summarise(r = cor_w(.data[[g]], .data[[paste0(g, "_next")]]),
+              r_weighted = cor_w(.data[[g]], .data[[paste0(g, "_next")]],
+                                 pmin(pitches, pitches_next)),
+              pairs = n(), .by = fg_type) |>
+    mutate(key = g)
+}) |>
+  list_rbind()
+
+# Averaged over pitch types, weighted by how many pairs each type has
+pitch_stability <- pitch_by_type |>
+  filter(!is.na(r)) |>
+  summarise(r = weighted.mean(r, pairs),
+            r_weighted = weighted.mean(r_weighted, pairs, na.rm = TRUE),
+            .by = key)
+
+# ---- Overall: one grade per pitcher-season -----------------------------------
+ours_overall <- map(seq_len(nrow(our_models)), function(i) {
+  key <- our_models$key[i]
+  player_ratings(our_models$run_id[i], min_pitches = params$min_pitches_overall) |>
+    select(game_year, pitcher, !!key := grade_vs_all, !!paste0(key, "_mix") := grade_vs_type)
+}) |>
+  reduce(inner_join, by = c("game_year", "pitcher"))
+
+overall_grades <- grade_info$key
+outcomes_now   <- c(era_minus = "ERA-", fip_minus = "FIP-", xera_minus = "xERA-", xfip_minus = "xFIP-")
+outcomes_next  <- c(era_minus = "next ERA-", fip_minus = "next FIP-", xera_minus = "next xERA-")
+
+overall <- ours_overall |>
+  inner_join(fangraphs, by = c("pitcher", "game_year" = "season")) |>
+  filter(ip >= params$min_ip) |>
+  filter(if_all(all_of(c(overall_grades, names(outcomes_now))), function(v) !is.na(v)))
+
+# Correlation of each predictor with each outcome. flip = -1 for grades
+# (a higher grade should mean a LOWER ERA-), +1 for this season's ERA- etc.
+# predicting next season's (lower already goes with lower).
+agreement_table <- function(data, predictors, outcomes, weight, outcome_suffix = "", flip = -1) {
+  map(predictors, function(p) {
+    map(names(outcomes), function(o) {
+      y <- data[[paste0(o, outcome_suffix)]]
+      tibble(key = p, outcome = outcomes[[o]],
+             r = flip * cor_w(data[[p]], y),
+             r_weighted = flip * cor_w(data[[p]], y, data[[weight]]))
+    }) |> list_rbind()
+  }) |> list_rbind()
+}
+
+# ---- 2. Overall grade, this year vs next -------------------------------------
+overall_pairs <- overall |>
+  inner_join(
+    overall |>
+      transmute(pitcher, game_year = game_year - 1,
+                across(all_of(overall_grades), identity, .names = "{.col}_next"), ip_next = ip),
+    by = c("pitcher", "game_year")
+  )
+
+overall_stability <- map(overall_grades, function(g) {
+  tibble(key = g,
+         r = cor_w(overall_pairs[[g]], overall_pairs[[paste0(g, "_next")]]),
+         r_weighted = cor_w(overall_pairs[[g]], overall_pairs[[paste0(g, "_next")]],
+                            pmin(overall_pairs$ip, overall_pairs$ip_next)))
+}) |>
+  list_rbind()
+
+# ---- 3. Same season ----------------------------------------------------------
+descriptive <- agreement_table(overall, overall_grades, outcomes_now, "ip")
+
+# ---- 4. Next season ----------------------------------------------------------
+next_season <- fangraphs |>
+  transmute(pitcher, game_year = season - 1, ip_next = ip,
+            era_minus_next = era_minus, fip_minus_next = fip_minus,
+            xera_minus_next = xera_minus)
+
+predictive_data <- overall |>
+  inner_join(next_season, by = c("pitcher", "game_year")) |>
+  filter(ip_next >= params$min_ip) |>
+  filter(if_all(c(era_minus_next, fip_minus_next, xera_minus_next), function(v) !is.na(v))) |>
+  mutate(weight = pmin(ip, ip_next))
+
+predictive <- agreement_table(predictive_data, overall_grades, outcomes_next, "weight",
+                              outcome_suffix = "_next", flip = -1)
+
+baselines <- c(era_minus = "This season's ERA-", fip_minus = "This season's FIP-",
+               xera_minus = "This season's xERA-", xfip_minus = "This season's xFIP-")
+predictive_baselines <- agreement_table(predictive_data, names(baselines), outcomes_next,
+                                        "weight", outcome_suffix = "_next", flip = +1)
+
+# ---- Wide tables: one row per grade, one column per outcome + average --------
+wide <- function(long, value = "r_weighted") {
+  long |>
+    select(key, outcome, value = all_of(value)) |>
+    pivot_wider(names_from = outcome, values_from = value) |>
+    mutate(average = rowMeans(pick(-key)))
+}
+descriptive_wide    <- wide(descriptive)
+predictive_wide     <- wide(predictive)
+baselines_wide      <- wide(predictive_baselines)
+# The actual stat from this season that best predicts next season's ERA-
+best_baseline       <- baselines_wide |> slice_max(`next ERA-`, n = 1)
+
+# ---- Scoreboard ---------------------------------------------------------------
+scoreboard <- grade_info |>
+  select(key, measures) |>
+  left_join(select(pitch_stability, key, pitch = r_weighted), by = "key") |>
+  left_join(select(overall_stability, key, overall = r_weighted), by = "key") |>
+  left_join(select(descriptive_wide, key, era_now = `ERA-`), by = "key") |>
+  left_join(select(predictive_wide, key, era_next = `next ERA-`), by = "key")
+
+# ---- 5. Our predictive Pitching+ -----------------------------------------------
+# For each run with components (chain pipelines), next-season ERA- is regressed
+# on the run's seven component scores (runs saved per 100 pitches), weighted by
+# innings. The fitted value is that run's "predictive Pitching+". Everything is
+# cross-validated by pitcher, so each pitcher is scored by weights fit without
+# him, and compared by out-of-sample R^2 with the grade as is and with
+# FanGraphs/PitchingBot grades and this season's stats, on the same pitchers.
+component_cols <- c("swing_runs", "called_strike_runs", "whiff_runs", "in_play_runs",
+                    "xwoba_runs", "count_runs", "interaction_runs")
+component_names <- c(swing_runs = "Swing", called_strike_runs = "Called strike",
+                     whiff_runs = "Whiff", in_play_runs = "In play",
+                     xwoba_runs = "Contact quality", count_runs = "Count",
+                     interaction_runs = "Interaction")
+
+# Pitcher-season component scores, saved in the run's folder after the first time
+breakdown_of <- function(run_id) {
+  cache <- file.path(run_folder(run_id),
+                     paste0("breakdown_pitcher_season_", params$min_pitches_overall, ".rds"))
+  if (file.exists(cache)) return(readRDS(cache))
+  out <- rating_breakdown(run_id, min_pitches = params$min_pitches_overall) |>
+    select(game_year, pitcher, all_of(component_cols))
+  saveRDS(out, cache)
+  out
+}
+
+# Out-of-fold predictions of next-season ERA- from `terms`, folds by pitcher
+cv_fit <- function(data, terms, folds = 10) {
+  formula <- reformulate(terms, "era_minus_next")
+  fold <- pitcher_fold(data$pitcher, folds)
+  prediction <- rep(NA_real_, nrow(data))
+  for (k in unique(fold)) {
+    fit <- lm(formula, data = data[fold != k, ], weights = weight)
+    prediction[fold == k] <- predict(fit, newdata = data[fold == k, ])
+  }
+  y <- data$era_minus_next
+  w <- data$weight
+  list(prediction = prediction,
+       r2 = 1 - sum(w * (y - prediction)^2) / sum(w * (y - weighted.mean(y, w))^2))
+}
+
+has_components <- our_models$pipeline %in% c("chain", "chain_rv")
+fg_grade_keys <- c("stuff_plus", "location_plus", "pitching_plus", "bot_stf", "bot_cmd", "bot_ovr")
+pp_base <- predictive_data |>
+  select(game_year, pitcher, weight, era_minus_next, era_minus, fip_minus, xfip_minus)
+
+# ---- 6. Leak check --------------------------------------------------------------
+# What a grade adds to a model that already knows this season's xFIP-
+adds_over_xfip <- function(data, terms) {
+  cv_fit(data, c(terms, "xfip_minus"))$r2 - cv_fit(data, "xfip_minus")$r2
+}
+# Correlation with "luck" (FIP- minus ERA-: sequencing, BABIP, defense) after
+# taking out FIP-; `x` is signed so higher = better grade
+luck_of <- function(data, x) {
+  luck <- data$fip_minus - data$era_minus
+  ok <- complete.cases(x, luck, data$fip_minus, data$weight)
+  w <- data$weight[ok]
+  rx <- resid(lm(x[ok] ~ data$fip_minus[ok], weights = w))
+  rl <- resid(lm(luck[ok] ~ data$fip_minus[ok], weights = w))
+  cor_w(rx, rl, w)
+}
+
+predictive_plus <- list()
+learned_weights <- list()
+pp_rows <- map(seq_len(nrow(our_models)), function(i) {
+  key <- our_models$key[i]
+  data <- pp_base |> mutate(grade = predictive_data[[key]])
+  as_is <- cv_fit(data, "grade")$r2
+  if (!has_components[i]) {
+    return(tibble(key = key, r2_as_is = as_is, r2_learned = NA_real_,
+                  adds_xfip = adds_over_xfip(data, "grade"), luck = luck_of(data, data$grade)))
+  }
+
+  data <- data |>
+    left_join(breakdown_of(our_models$run_id[i]), by = c("game_year", "pitcher")) |>
+    filter(if_all(all_of(component_cols), function(v) !is.na(v)))
+  used <- component_cols[map_dbl(component_cols, function(col) sd(data[[col]])) > 1e-9]
+  learned <- cv_fit(data, used)
+
+  # The predictive Pitching+ itself: 100 = average, 10 = one SD, higher = better
+  predictive_plus[[key]] <<- data |>
+    mutate(predicted_next_era_minus = learned$prediction) |>
+    mutate(predictive_pitching_plus = round(100 - 10 * (predicted_next_era_minus - mean(predicted_next_era_minus)) /
+                                              sd(predicted_next_era_minus)), .by = game_year) |>
+    transmute(model = our_models$label[i], run_id = our_models$run_id[i], game_year, pitcher,
+              predicted_next_era_minus = round(predicted_next_era_minus, 1),
+              predictive_pitching_plus)
+
+  # Weights from a fit on all of them: ERA- points per 1 SD of each component
+  # (positive = a better component score means a lower next-season ERA-)
+  full_fit <- lm(reformulate(used, "era_minus_next"), data = data, weights = weight)
+  learned_weights[[key]] <<- tibble(
+    model = our_models$label[i], component = component_names[used],
+    effect = -coef(full_fit)[used] * map_dbl(used, function(col) sd(data[[col]]))
+  )
+  # leak checks on the best version (the learned weights)
+  tibble(key = key, r2_as_is = as_is, r2_learned = learned$r2,
+         adds_xfip = adds_over_xfip(data, used),
+         luck = luck_of(data, -learned$prediction))
+}) |>
+  list_rbind()
+
+pp_table <- bind_rows(
+  pp_rows,
+  map(intersect(fg_grade_keys, names(predictive_data)), function(key) {
+    data <- pp_base |> mutate(grade = predictive_data[[key]])
+    tibble(key = key, r2_as_is = cv_fit(data, "grade")$r2, r2_learned = NA_real_,
+           adds_xfip = adds_over_xfip(data, "grade"), luck = luck_of(data, data$grade))
+  }) |> list_rbind()
+) |>
+  mutate(best = coalesce(r2_learned, r2_as_is), gain = r2_learned - r2_as_is)
+
+pp_benchmarks <- map(names(baselines), function(stat) {
+  r2 <- cv_fit(pp_base |> mutate(grade = predictive_data[[stat]]), "grade")$r2
+  tibble(name = baselines[[stat]], r2_as_is = r2, best = r2)
+}) |>
+  list_rbind()
+
+if (length(predictive_plus) > 0) {
+  write_csv(list_rbind(predictive_plus), file.path(lab$extra_folder, "predictive_pitching_plus.csv"))
+}
+
+# ---- 7. Career-length test --------------------------------------------------------
+# Idea: a leak through a pitcher's OTHER seasons gets stronger the more seasons
+# he has in the data; reading talent off the pitches doesn't. So for each
+# comparison, measure one grade's edge over another in each career bucket and
+# see whether it grows. Settings are the career_* params at the top.
+
+# Step 1. Career length = seasons (2020-2026) with a grade, put into buckets
+breaks <- sort(unique(params$career_breaks))
+bucket_labels <- map_chr(seq_along(breaks), function(i) {
+  low <- if (i == 1) 2 else breaks[i - 1] + 1     # every pitcher here has 2+ seasons
+  if (low == breaks[i]) paste(low, "seasons") else paste0(low, "-", breaks[i], " seasons")
+})
+career_seasons <- ours_overall |> count(pitcher, name = "seasons")
+cl_data <- predictive_data |>
+  left_join(career_seasons, by = "pitcher") |>
+  mutate(career = cut(seasons, breaks = c(1, breaks), labels = bucket_labels))
+
+# Step 2. The comparisons. Leak rows: each LEAKY run vs its honest twin (same
+# model with pitcher folds). Outside rows: FanGraphs/PitchingBot vs our
+# honest reference model in the same group.
+twin_id <- function(cfg) {
+  reduced <- core_config(cfg)
+  reduced$pitcher_folds <- NULL
+  reduced$pitcher_holdout <- NULL
+  reduced$season_folds <- NULL
+  rlang::hash(list(reduced, cfg$mode))
+}
+career_mode <- params$career_mode     # (our_models has its own `params` column)
+career_models <- our_models |>
+  filter(mode == career_mode) |>
+  mutate(twin = map_chr(config, twin_id),
+         short = str_remove(base, ", (LEAKY \\(season folds\\)|IN-SAMPLE \\(trained on everyone\\))$"))
+# Section 7 uses the season-fold leaks (in-sample runs are in section 8)
+leak_pairs <- career_models |>
+  filter(leak == "LEAKY") |>
+  inner_join(career_models |> filter(!leaky) |> select(twin, b = key), by = "twin") |>
+  transmute(category, a = key, b, kind = "leak", name = short)
+
+pick_reference <- function(k, experiment_name) {
+  if (nzchar(experiment_name)) {                       # chosen in the params
+    hit <- career_models |> filter(!leaky, map_chr(config, "name") == experiment_name)
+    if (nrow(hit) == 0) stop("career reference '", experiment_name, "' isn't a finished ",
+                             params$career_mode, " run", call. = FALSE)
+    return(hit$key[1])
+  }
+  # automatic: the honest twin of a leaky chain model in this group
+  candidates <- leak_pairs |>
+    filter(category == k) |>
+    left_join(select(career_models, key, pipeline), by = c("b" = "key")) |>
+    arrange(pipeline != "chain")
+  if (nrow(candidates) == 0) NA_character_ else candidates$b[1]
+}
+references <- c(stuff = pick_reference("stuff", params$career_reference_stuff),
+                stuff_location = pick_reference("stuff_location", params$career_reference_location))
+outside_grades <- list(stuff = c("stuff_plus", "bot_stf"), stuff_location = c("pitching_plus", "bot_ovr"))
+outside_pairs <- imap(outside_grades, function(grades, k) {
+  if (is.na(references[[k]])) return(NULL)
+  tibble(category = k, a = grades, b = references[[k]], kind = "outside",
+         name = paste(grade_info$name[match(grades, grade_info$key)], "vs. our",
+                      str_to_lower(career_models$short[career_models$key == references[[k]]])))
+}) |>
+  list_rbind()
+career_pairs <- bind_rows(leak_pairs, outside_pairs)
+
+# Step 3. Edge of a over b in each bucket = difference in correlation with
+# next-season ERA- (positive = a is better). Ranges: resample pitchers within
+# each bucket; the change (last bucket minus first) is resampled the same way.
+edge_in <- function(d, a, b) {
+  -cor_w(d[[a]], d$era_minus_next, d$weight) + cor_w(d[[b]], d$era_minus_next, d$weight)
+}
+resample_pitchers <- function(d) {
+  rows_of <- split(seq_len(nrow(d)), d$pitcher)
+  d[unlist(rows_of[sample(names(rows_of), replace = TRUE)], use.names = FALSE), ]
+}
+set.seed(2026)
+career_results <- pmap(career_pairs, function(category, a, b, kind, name) {
+  by_bucket <- map(bucket_labels, function(bucket) {
+    filter(cl_data, career == bucket, !is.na(.data[[a]]), !is.na(.data[[b]]))
+  })
+  edges <- map_dbl(by_bucket, edge_in, a = a, b = b)
+  draws <- replicate(params$career_reps,
+                     map_dbl(by_bucket, function(d) edge_in(resample_pitchers(d), a, b)))
+  change_draws <- draws[length(bucket_labels), ] - draws[1, ]
+  change <- edges[length(edges)] - edges[1]
+  low <- unname(quantile(change_draws, 0.05, na.rm = TRUE))
+  high <- unname(quantile(change_draws, 0.95, na.rm = TRUE))
+  tibble(
+    category, kind, name,
+    bucket = factor(bucket_labels, levels = bucket_labels),
+    pitcher_seasons = map_int(by_bucket, nrow),
+    edge = edges,
+    edge_low = apply(draws, 1, quantile, 0.05, na.rm = TRUE),
+    edge_high = apply(draws, 1, quantile, 0.95, na.rm = TRUE),
+    change = change, change_low = low, change_high = high,
+    verdict = case_when(is.na(low) | is.na(high) ~ "not enough data",
+                        low > 0  ~ "grows with career length",
+                        high < 0 ~ "shrinks with career length",
+                        .default = "no clear trend")
+  )
+}) |>
+  list_rbind()
+
+# Step 4. One line per comparison, for the tables and verdicts
+career_summary <- career_results |>
+  select(category, kind, name, bucket, edge, change, change_low, change_high, verdict) |>
+  pivot_wider(names_from = bucket, values_from = edge)
+
+# ---- 8. Leak profile ----------------------------------------------------------------
+# Each of our models in up to three versions that saw more and more of the pitcher:
+#   honest     never saw him (20 pitcher folds)
+#   LEAKY      saw his OTHER seasons (leave one season out)
+#   IN-SAMPLE  saw every season, the graded one included (trained on everyone)
+# For each version, and for FanGraphs / PitchingBot, five numbers on one shared sample.
+
+# Step 1. Career ERA- for each pitcher-season Y: innings-weighted ERA- over his
+# 2020-2026 seasons OTHER THAN Y AND Y+1. Next season is the one being predicted,
+# so it has to stay out, or career ERA- would contain the answer.
+season_era <- fangraphs |>
+  filter(!is.na(era_minus), !is.na(ip), ip > 0) |>
+  select(pitcher, game_year = season, ip, era_minus)
+career_era <- season_era |>
+  mutate(total_ip = sum(ip), total_runs = sum(ip * era_minus), .by = pitcher) |>
+  left_join(season_era |> transmute(pitcher, game_year = game_year - 1L,
+                                    ip_n = ip, runs_n = ip * era_minus),
+            by = c("pitcher", "game_year")) |>
+  mutate(ip_n = coalesce(ip_n, 0), runs_n = coalesce(runs_n, 0),
+         career_ip = total_ip - ip - ip_n,
+         career_era = (total_runs - ip * era_minus - runs_n) / career_ip) |>
+  filter(career_ip >= params$min_ip) |>
+  select(pitcher, game_year, career_era)
+
+# Step 2. The grades: every model family (same model, any leak setting) that has
+# an honest version and at least one leaky one, in career_mode
+ce_models <- career_models |>
+  filter(any(leak == "honest") & any(leak != "honest"), .by = twin) |>
+  transmute(category, key, name = short, version = leak, kind = leak, pipeline, run_id)
+
+# Step 3. Per group: one shared sample, then five numbers per grade
+#   r_now     correlation with this season's ERA- (the descriptive test)
+#   r_career  correlation with career ERA- (his other seasons, next one excluded)
+#   r_next    correlation with next-season ERA- (the forecasting test)
+#   r2_alone  next-season R^2 on its own (cross-validated by pitcher)
+#   adds      R^2 it adds on top of career ERA-
+# Correlations are signed so + = a better grade goes with a lower ERA-.
+ce_metrics <- function(data, terms, score) {
+  career_only <- cv_fit(data, "career_era")$r2
+  tibble(r_now    = -cor_w(score, data$era_minus, data$weight),
+         r_career = -cor_w(score, data$career_era, data$weight),
+         r_next   = -cor_w(score, data$era_minus_next, data$weight),
+         r2_alone = cv_fit(data, terms)$r2,
+         adds     = cv_fit(data, c(terms, "career_era"))$r2 - career_only)
+}
+
+ce_results <- map(intersect(c("stuff", "stuff_location"), unique(ce_models$category)), function(k) {
+  ours <- filter(ce_models, category == k)
+  outside <- intersect(outside_grades[[k]], names(predictive_data))
+  data <- predictive_data |>
+    select(game_year, pitcher, weight, era_minus, era_minus_next, xfip_minus,
+           all_of(c(ours$key, outside))) |>
+    inner_join(career_era, by = c("game_year", "pitcher"))
+  chain_keys <- ours$key[ours$pipeline %in% c("chain", "chain_rv")]
+  for (key in chain_keys) {               # components, for the re-weighted versions
+    data <- data |>
+      left_join(breakdown_of(ours$run_id[ours$key == key]) |>
+                  rename_with(function(col) paste0(key, "__", col), all_of(component_cols)),
+                by = c("game_year", "pitcher"))
+  }
+  data <- filter(data, if_all(everything(), function(v) !is.na(v)))
+
+  rows <- list(
+    # benchmarks
+    tibble(grade = "Career ERA- (other seasons, not next)", version = "benchmark", kind = "benchmark",
+           r_now = cor_w(data$career_era, data$era_minus, data$weight), r_career = NA_real_,
+           r_next = cor_w(data$career_era, data$era_minus_next, data$weight),
+           r2_alone = cv_fit(data, "career_era")$r2, adds = NA_real_),
+    ce_metrics(data, "xfip_minus", -data$xfip_minus) |>
+      mutate(grade = "This season's xFIP-", version = "benchmark", kind = "benchmark")
+  )
+  for (g in outside) {
+    rows[[length(rows) + 1]] <- ce_metrics(data, g, data[[g]]) |>
+      mutate(grade = grade_info$name[grade_info$key == g],
+             version = grade_info$source[grade_info$key == g], kind = "outside")
+  }
+  for (i in seq_len(nrow(ours))) {
+    key <- ours$key[i]
+    rows[[length(rows) + 1]] <- ce_metrics(data, key, data[[key]]) |>
+      mutate(grade = ours$name[i], version = paste0(ours$version[i], ", as is"), kind = ours$kind[i],
+             pipeline = ours$pipeline[i])
+    if (key %in% chain_keys) {          # re-weighted: multiple linear model on its components
+      terms <- paste0(key, "__", component_cols)
+      terms <- terms[map_dbl(terms, function(col) sd(data[[col]])) > 1e-9]
+      fit <- cv_fit(data, terms)
+      rows[[length(rows) + 1]] <- ce_metrics(data, terms, -fit$prediction) |>
+        mutate(grade = ours$name[i], version = paste0(ours$version[i], ", re-weighted"),
+               kind = ours$kind[i], pipeline = ours$pipeline[i])
+    }
+  }
+  list_rbind(rows) |> mutate(category = k, pitcher_seasons = nrow(data))
+}) |>
+  list_rbind()
+
+# Step 4. Which of our versions each outside grade looks most like: the closest
+# (as-is) version of our main model in the same group, over the three correlations
+leak_levels <- c("honest", "LEAKY", "IN-SAMPLE")
+ce_main <- ce_results |>
+  filter(kind %in% leak_levels, str_ends(version, "as is")) |>
+  # main model per group: the chain model with the most leak versions
+  mutate(n_versions = n(), .by = c(category, grade)) |>
+  arrange(category, pipeline != "chain", desc(n_versions)) |>
+  filter(grade == first(grade), .by = category)
+closest_version <- function(k, row) {
+  ours <- filter(ce_main, category == k)
+  if (nrow(ours) == 0) return(NA_character_)
+  d <- (ours$r_now - row$r_now)^2 + (ours$r_career - row$r_career)^2 + (ours$r_next - row$r_next)^2
+  ours$kind[which.min(d)]
+}
+```
+
+**Built** `r format(Sys.time(), "%Y-%m-%d %H:%M")` from `r nrow(our_models)` of our runs
+(**`r paste(report_modes, collapse = " and ")`** mode, trained and scored `r params$seasons`, `r params$folds` pitcher folds).
+Every finished run on that setup is included, so **older versions of our models appear too**,
+marked *[old, date: what was different]*. That lets each change be compared with the versions
+before it. The full list is in the appendix.
+
+```{=html}
+<style>
+.main-container { max-width: 1500px !important; }
+.lb-wrap { overflow-x: auto; margin: 0.5em 0 1.5em; }
+table.lb { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+table.lb th { background: #2c3e50; color: white; padding: 7px 8px; cursor: pointer;
+              user-select: none; text-align: center; vertical-align: bottom;
+              line-height: 1.25; min-width: 70px; }
+table.lb th:nth-child(-n+3) { text-align: left; }
+table.lb th:hover { background: #3d5469; }
+table.lb th::after { content: " \2195"; opacity: 0.35; }
+table.lb th.sorted[data-dir="desc"]::after { content: " \25BC"; opacity: 1; }
+table.lb th.sorted[data-dir="asc"]::after  { content: " \25B2"; opacity: 1; }
+table.lb td { padding: 5px 8px; border-bottom: 1px solid #e5e5e5; }
+table.lb td.name { white-space: nowrap; }
+table.lb td.num { text-align: center; font-variant-numeric: tabular-nums; white-space: nowrap; }
+table.lb td.version { color: #666; font-size: 12px; min-width: 120px; }
+table.lb .rk { font-size: 11px; color: #555; margin-left: 3px; }
+table.lb tr.ours td.name { font-weight: 700; border-left: 4px solid #c0392b; }
+table.lb tr.bench td { background: #f2f2f2 !important; color: #777; font-style: italic; }
+table.lb tr:hover td { filter: brightness(0.96); }
+.pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px;
+        font-style: normal; color: white; }
+.pill.ours { background: #c0392b; }
+.pill.fangraphs { background: #2e86c1; }
+.pill.pitchingbot { background: #7d3c98; }
+.pill.benchmark { background: #999; }
+.answer { background: #eef6ee; border-left: 4px solid #74c476; padding: 8px 12px; margin: 0.8em 0; }
+</style>
+<script>
+function lbSort(th) {
+  const table = th.closest("table"), tbody = table.tBodies[0];
+  const col = Array.from(th.parentNode.children).indexOf(th);
+  // first click on a column sorts high-to-low; clicking again flips it
+  const dir = th.dataset.dir === "desc" ? "asc" : "desc";
+  th.parentNode.querySelectorAll("th").forEach(h => { h.classList.remove("sorted"); h.dataset.dir = ""; });
+  th.classList.add("sorted"); th.dataset.dir = dir;
+  const rows = Array.from(tbody.rows);
+  rows.sort((a, b) => {
+    const x = a.cells[col].dataset.v, y = b.cells[col].dataset.v;
+    const nx = parseFloat(x), ny = parseFloat(y);
+    if (!isNaN(nx) || !isNaN(ny)) {
+      if (isNaN(nx)) return 1;          // blanks always last
+      if (isNaN(ny)) return -1;
+      return dir === "desc" ? ny - nx : nx - ny;
+    }
+    return dir === "desc" ? y.localeCompare(x) : x.localeCompare(y);
+  });
+  rows.forEach(r => tbody.appendChild(r));
+}
+</script>
+```
+
+# How to read this report
+
+- **Each number is a correlation (r)** between a grade and something it should line up with.
+  0 = no relationship, 1 = perfect. Squared, it's roughly the share of the spread explained:
+  r = 0.40 → about 16%.
+- **Higher is always better.** For ERA-, FIP-, xERA- and xFIP-, lower is better, so those
+  signs are flipped.
+- **Fair fights only.** Grades are ranked only against grades built from the same kind of
+  information, and each group gets its own tab:
+  - **Stuff-only grades:** our no-location model, Stuff+, botStf
+  - **Stuff + location grades:** our full model, Pitching+, botOvr
+  - **Location / command grades:** Location+, botCmd (we have no grade of this kind, so this
+    tab is for reference)
+- **Leaderboards:** click any column header to sort by it, and click again to flip the order.
+  Darker green means better within that column, and the small **#** is the rank within the tab.
+  Our grades are bold with a red edge. Grey rows are the bar to beat: the pitcher's actual
+  stats, which aren't ranked.
+- **Our models:**
+  - The *full model* uses every feature, including where the pitch crossed the plate.
+  - The *no-location model* drops location and approach angles, but still knows the count and
+    batter side.
+  - *Mix-adjusted* compares each pitch with others of its type before averaging, so a pitcher
+    doesn't get credit just for throwing more of a pitch type that grades well.
+  - **Old versions** stay in the tables, marked *[old, date: what was different]*, e.g.
+    *[old, Dec 08: plate_x_batter instead of x_edge_dist + inside_half]*. Rows without that
+    tag are the current version.
+- **Weighted:** pitchers count by innings and pitches by pitch count. Unweighted versions are
+  in the appendix.
+- **Small gaps are ties.** Treat differences of about 0.02 or less as a wash.
+
+# Scoreboard
+
+All four tests in one place, starting sorted by **predicts next-season ERA-**, the forecasting
+test. The answers below are for that column.
+
+```{r, results = "asis"}
+answer_box(scoreboard, "era_next",
+           extra = sprintf("For comparison, the best actual stat, %s, predicts next-season ERA- at %.2f (the grey row).",
+                           lower_first(baselines[[best_baseline$key]]), best_baseline$`next ERA-`))
+scoreboard_columns <- c("1. Pitch grade holds up" = "pitch", "2. Overall grade holds up" = "overall",
+                        "3. Correlation to in-season ERA-" = "era_now",
+                        "4. Predicts next-season ERA-" = "era_next")
+category_tabs(what = "Each row is one grade, scored on all four tests.", function(k) {
+  leaderboard(
+    scoreboard, category = k, columns = scoreboard_columns,
+    benchmarks = tibble(name = baselines[[best_baseline$key]], era_next = best_baseline$`next ERA-`)
+  )
+  cat("Columns 3 and 4 use ERA- only. Sections 3 and 4 add FIP-, xERA- and xFIP-.",
+      "\"&ndash;\" means the test doesn't apply: pitch grades are already compared within their",
+      "pitch type, so the mix-adjusted versions are the same thing there.\n\n")
+})
+```
+
+# 1. Does each pitch's grade hold up next year?
+
+**The test:** a pitcher's slider grade this year against his slider grade next year, and the
+same for every pitch. A grade that measures something real about the pitch should mostly carry
+over.
+
+```{r, results = "asis"}
+answer_box(pitch_stability, "r_weighted")
+```
+
+How it's computed:
+
+- It uses `r format(nrow(pitch_pairs), big.mark = ",")` pitcher-pitch pairs, each with at least
+  `r params$min_pitches_pitch` pitches of that type in both seasons. Every grade is scored on
+  the same pairs.
+- The correlation is taken within each pitch type, then averaged. Each type counts by its
+  number of pairs, and each pair by its pitch count.
+- Statcast types are matched to FanGraphs': FF → FA, ST and SV → SL, CS → CU.
+- In the by-type table, the number in brackets after each pitch type is its number of pairs.
+  Small groups are noisy.
+
+```{r, results = "asis"}
+by_type_columns <- pitch_by_type |>
+  distinct(fg_type, pairs) |>
+  arrange(desc(pairs)) |>
+  mutate(header = paste0(fg_type, " (", pairs, ")"))
+pitch_by_type_wide <- pitch_by_type |>
+  select(key, fg_type, r_weighted) |>
+  pivot_wider(names_from = fg_type, values_from = r_weighted) |>
+  left_join(select(pitch_stability, key, all_types = r_weighted), by = "key")
+
+category_tabs(what = paste("Each row is one grade. The number is how well a pitch's grade this year",
+                           "matches the same pitch's grade next year (higher = more stable)."), function(k) {
+  leaderboard(pitch_stability, category = k, columns = c("Year-to-year r" = "r_weighted"))
+  cat("**By pitch type:**\n\n")
+  leaderboard(pitch_by_type_wide, category = k,
+              columns = c(set_names(by_type_columns$fg_type, by_type_columns$header),
+                          "All types" = "all_types"))
+})
+```
+
+# 2. Does the overall grade hold up next year?
+
+**The test:** a pitcher's overall grade this year against his overall grade next year.
+
+```{r, results = "asis"}
+answer_box(overall_stability, "r_weighted")
+```
+
+`r format(nrow(overall_pairs), big.mark = ",")` pitchers with at least `r params$min_ip` IP in
+back-to-back seasons. **Watch out:** stable isn't the same as right. A grade that only measured
+velocity would be very stable, so read this together with section 4.
+
+```{r, results = "asis"}
+category_tabs(what = paste("Each row is one grade. The number is how well a pitcher's overall grade",
+                           "this year matches his overall grade next year."), function(k) {
+  leaderboard(overall_stability, category = k, columns = c("Year-to-year r" = "r_weighted"))
+})
+```
+
+# 3. Does the grade match how the pitcher did this season?
+
+**The test:** same season. How well does the grade line up with the pitcher's ERA-? This is
+**descriptive**: does it explain results that already happened? The tables also show FIP-,
+xERA- and xFIP-. Click a header to rank by one of those instead.
+
+**Answers for ERA-:**
+
+```{r, results = "asis"}
+answer_box(descriptive_wide, "ERA-")
+```
+
+`r format(nrow(overall), big.mark = ",")` pitcher-seasons with at least `r params$min_ip` IP.
+FIP- and xFIP- are mostly strikeouts and walks, which a pitch grade sees most directly. ERA-
+also carries defense, sequencing and luck, so every grade scores lowest there.
+
+```{r, results = "asis"}
+category_tabs(what = paste("Each row is one grade. Each number is its correlation with that stat in the",
+                           "same season (sign flipped, so higher = better). Ranked by ERA-."), function(k) {
+  leaderboard(descriptive_wide, category = k, columns = set_names(unname(outcomes_now)),
+              sort_by = "ERA-")
+})
+```
+
+# 4. Does the grade predict next season?
+
+**The test:** a grade from this season against the pitcher's ERA- **next** season. This is the
+forecasting test. The tables also show next season's FIP- and xERA-. The grey rows in every tab
+are the bar to beat: how well this season's actual stats predict next season.
+
+**Answers for next-season ERA-:**
+
+```{r, results = "asis"}
+answer_box(predictive_wide, "next ERA-",
+           extra = sprintf("The best actual stat, %s, gets %.2f.",
+                           lower_first(baselines[[best_baseline$key]]), best_baseline$`next ERA-`))
+```
+
+`r format(nrow(predictive_data), big.mark = ",")` pitchers with at least `r params$min_ip` IP
+in back-to-back seasons.
+
+```{r, fig.height = 7}
+best_baseline_by_outcome <- predictive_baselines |>
+  slice_max(r_weighted, n = 1, by = outcome)
+
+predictive |>
+  left_join(grade_info, by = "key") |>
+  mutate(category = factor(categories[category], levels = categories),
+         grade = reorder(label_of(key), r_weighted)) |>
+  ggplot(aes(r_weighted, grade, colour = source == "Ours")) +
+  geom_vline(data = best_baseline_by_outcome, aes(xintercept = r_weighted),
+             linetype = "dashed", colour = "grey50") +
+  geom_point(size = 3) +
+  facet_grid(category ~ outcome, scales = "free_y", space = "free_y",
+             labeller = labeller(category = label_wrap_gen(12))) +
+  scale_colour_manual(values = c(`TRUE` = "#c0392b", `FALSE` = "grey40"), guide = "none") +
+  labs(x = "Correlation with next season (higher = better)", y = NULL,
+       title = "Predicting next season, by group",
+       subtitle = "Ours in red. Dashed line: the best actual stat from this season")
+```
+
+```{r, results = "asis"}
+category_tabs(what = paste("Each row is one grade. Each number is how well it predicts that stat next",
+                           "season (higher = better). Ranked by next-season ERA-. Grey rows: this",
+                           "season's actual stats, the bar to beat."), function(k) {
+  leaderboard(predictive_wide, category = k,
+              columns = set_names(unname(outcomes_next)), sort_by = "next ERA-",
+              benchmarks = mutate(baselines_wide, name = baselines[key], .keep = "unused"))
+})
+```
+
+# 5. Our predictive Pitching+
+
+**The idea:** our grade adds its seven components with equal weight. Instead, for **each** of
+our runs, let a simple multiple linear regression choose how much each component should count
+for forecasting:
+
+> next-season ERA- ~ swing + called strike + whiff + in play + contact quality + count + interaction
+
+The fitted value is that run's **predictive Pitching+**: 100 = average, every 10 points = one
+standard deviation, higher = a better forecast. Details:
+
+- **Same pitchers:** the `r format(nrow(pp_base), big.mark = ",")` back-to-back seasons with at
+  least `r params$min_ip` IP from section 4.
+- **Weighted** by innings (the smaller of the two seasons).
+- **Cross-validated by pitcher:** each pitcher is scored by weights fit without him, so the R²
+  is out-of-sample.
+
+**R²** is the share of the variation in next-season ERA- each grade explains, out of sample.
+ERA- is noisy, so even good numbers are small (r = 0.35 is R² ≈ 0.12).
+
+- **Predictive Pitching+:** our runs with the learned weights.
+- **Grade as is:** the same run with equal weights, as in sections 1–4.
+- **Gain:** what re-weighting adds.
+
+FanGraphs and PitchingBot grades only have the "as is" version. The **Best** column ranks
+everything together. Grey rows are this season's actual stats. Runs trained on one run-value
+target have no components, so they only get "as is".
+
+```{r, results = "asis"}
+category_tabs(what = paste("Each row is one grade. Numbers are out-of-sample R² for next-season ERA-",
+                           "(higher = better). Ranked by the Best column."), function(k) {
+  leaderboard(pp_table, category = k,
+              columns = c("Grade as is (R²)" = "r2_as_is",
+                          "Predictive Pitching+ (R²)" = "r2_learned",
+                          "Gain from re-weighting" = "gain",
+                          "Best (R²)" = "best"),
+              sort_by = "best", benchmarks = pp_benchmarks)
+})
+```
+
+**Learned weights:** how many points of next-season ERA- a 1-SD better score on each component
+is worth, for each run (positive = helps, near 0 = useless, negative = hurts). These come from
+one fit on all pitchers, so they're for reading, not scoring.
+
+```{r}
+if (length(learned_weights) > 0) {
+  list_rbind(learned_weights) |>
+    pivot_wider(names_from = component, values_from = effect) |>
+    mutate(across(where(is.numeric), function(x) round(x, 1))) |>
+    knitr::kable()
+}
+```
+
+Every pitcher-season's predictive Pitching+ for every run is saved in
+`r file.path(lab$extra_folder, "predictive_pitching_plus.csv")`.
+
+# 6. Leak check
+
+Our LEAKY runs grade each season with models that saw the same pitcher's other seasons, future
+ones included. They're there to show what a leak looks like, so we can check whether
+FanGraphs' and PitchingBot's grades look like that too. Three numbers per grade, on the same
+pitchers as section 5. For our runs, each uses the best version (re-weighted where it has
+components).
+
+- **Next-season R²:** how well it forecasts next-season ERA- on its own (section 5's Best).
+- **Adds on top of xFIP-:** the R² it adds to a model that already knows this season's xFIP-.
+  Memorizing a pitcher mostly re-learns his results, and xFIP- already has those. **A leaky
+  grade gains a lot alone but adds little here.** Better measurement of the pitches adds a lot.
+- **Tracks luck:** correlation with FIP- minus ERA- (sequencing, balls in play, defense) after
+  taking out FIP-. Pitch traits barely predict luck, so **an honest grade sits near 0**. A model
+  that has seen the pitcher's results can pick it up.
+  - Our leaky runs leave out the season being graded, so they can only pick up luck that
+    carries over between seasons. That makes this column a weaker detector for them.
+  - Not shaded or ranked, since higher isn't better.
+
+**How to read it:** compare each LEAKY run with its honest twin. That shows what leaking does
+to each column. Then see whether Stuff+ and Pitching+ look like the leaky rows or the honest
+ones.
+
+```{r, results = "asis"}
+category_tabs(what = paste("Each row is one grade. Leaky grades gain next-season R² but not",
+                           "\"adds on top of xFIP-\". Grey rows: this season's actual stats."), function(k) {
+  leaderboard(pp_table, category = k,
+              columns = c("Next-season R²" = "best",
+                          "Adds on top of xFIP- (R²)" = "adds_xfip",
+                          "Tracks luck (r, net of FIP-)" = "luck"),
+              sort_by = "best", plain = "luck",
+              benchmarks = select(pp_benchmarks, name, best))
+})
+```
+
+# 7. Career-length test
+
+**The question:** does a grade's edge grow with a pitcher's career length?
+
+- **A leak's edge should grow.** Our LEAKY runs grade a pitcher with models that saw his other
+  seasons, so the longer his career, the more of his track record they've memorized.
+- **Real measurement's edge shouldn't.** Reading talent off the pitches works the same for a
+  second-year pitcher as for a veteran.
+
+**How:** pitchers are grouped by how many 2020-2026 seasons they have with a grade
+(`r paste(bucket_labels, collapse = " / ")`), using the `r params$career_mode`-mode runs. In each
+group, the **edge** is how much better one grade's correlation with next-season ERA- is than
+another's (+0.03 = three hundredths better). The **change** is the edge in the longest-career
+group minus the shortest, with a 90% range from resampling pitchers
+(`r params$career_reps` times).
+
+- **grows with career length:** the whole range is above 0.
+- **shrinks with career length:** the whole range is below 0.
+- **no clear trend:** the range includes 0.
+
+Settings (bucket edges, resamples, mode, reference models) are the `career_*` lines at the top
+of the Rmd.
+
+```{r, results = "asis"}
+fmt <- function(x) ifelse(is.na(x), "-", sprintf("%+.3f", x))
+range_text <- function(low, high) sprintf("[%s, %s]", fmt(low), fmt(high))
+
+if (nrow(career_results) == 0) {
+  cat("*No LEAKY runs with an honest twin in", params$career_mode, "mode yet.*\n")
+} else {
+  sizes <- career_results |> distinct(bucket, pitcher_seasons) |> slice_max(pitcher_seasons, n = 1, by = bucket)
+  cat("Pitcher-seasons per group: ", paste0(sizes$bucket, " ", format(sizes$pitcher_seasons, big.mark = ","),
+                                            collapse = " | "), ".\n\n", sep = "")
+
+  for (k in intersect(c("stuff", "stuff_location"), career_summary$category)) {
+    rows <- career_summary |> filter(category == k)
+    leaks <- rows |> filter(kind == "leak")
+    outside <- rows |> filter(kind == "outside")
+    cat("\n\n## ", categories[[k]], "\n\n", sep = "")
+
+    # Verdict in words
+    leak_grows <- any(leaks$verdict == "grows with career length")
+    cat('::: {.answer}\n\n')
+    if (nrow(leaks) > 0) {
+      cat(sprintf("- **Our leaks:** %s\n", paste(sprintf("%s: %s (change %s)", leaks$name, leaks$verdict,
+                                                             fmt(leaks$change)), collapse = "; ")))
+    }
+    for (i in seq_len(nrow(outside))) {
+      cat(sprintf("- **%s:** %s (change %s, range %s)\n", outside$name[i], outside$verdict[i],
+                  fmt(outside$change[i]), range_text(outside$change_low[i], outside$change_high[i])))
+    }
+    cat("\n", if (!leak_grows) {
+      "**Reading:** none of our own leaks clearly grows with career length here, so this test can't detect a leak, and it can't judge the outside grades either."
+    } else if (any(outside$verdict == "grows with career length")) {
+      "**Reading:** at least one outside grade grows with career length like our leak does. That's the pattern a leak would leave."
+    } else {
+      "**Reading:** our leak grows with career length, and the outside grades don't clearly do the same, so their edge doesn't look like this kind of leak."
+    }, "\n\n:::\n\n", sep = "")
+
+    # Tables: leaks, then outside grades
+    show <- function(df, title) {
+      if (nrow(df) == 0) return(invisible())
+      cat("**", title, "**\n\n", sep = "")
+      df |>
+        transmute(comparison = name,
+                  across(all_of(bucket_labels), fmt),
+                  `change` = fmt(change),
+                  `90% range of change` = range_text(change_low, change_high),
+                  verdict) |>
+        knitr::kable(align = paste0("l", strrep("c", length(bucket_labels) + 2), "l")) |>
+        print()
+      cat("\n\n")
+    }
+    show(leaks, "What a leak looks like: our LEAKY run's edge over its honest twin")
+    show(outside, "Outside grades: edge over our honest model")
+  }
+}
+```
+
+```{r, fig.height = 7}
+if (nrow(career_results) > 0) {
+  career_results |>
+    # panels in reading order: Stuff-only first, our leaks before outside grades
+    arrange(factor(category, levels = c("stuff", "stuff_location")), kind != "leak") |>
+    mutate(panel = paste0(categories[category], ":\n", str_wrap(name, 38)),
+           panel = factor(panel, levels = unique(panel)),
+           kind = if_else(kind == "leak", "Our leak (LEAKY minus honest twin)",
+                          "Outside grade minus our honest model")) |>
+    ggplot(aes(bucket, edge, colour = kind, group = name)) +
+    geom_hline(yintercept = 0, colour = "grey60", linetype = "dashed") +
+    geom_line(linewidth = 0.9) +
+    geom_pointrange(aes(ymin = edge_low, ymax = edge_high)) +
+    facet_wrap(~ panel, ncol = 3) +
+    scale_colour_manual(values = c("Our leak (LEAKY minus honest twin)" = "#c0392b",
+                                   "Outside grade minus our honest model" = "#2e86c1")) +
+    labs(x = "Career length", y = "Edge in correlation with next-season ERA-", colour = NULL,
+         title = "Does each edge grow with career length?",
+         subtitle = "Red: what a leak looks like. Blue: FanGraphs / PitchingBot. Bars: 90% range") +
+    theme_minimal() +
+    theme(legend.position = "bottom", strip.text = element_text(face = "bold", hjust = 0))
+}
+```
+
+# 8. Leak profile
+
+**The idea:** we can build leaks on purpose and see what they do to every test at once, then
+check which one Stuff+ and Pitching+ look like. Each of our models comes in up to three versions
+that saw more and more of the pitcher being graded:
+
+- **honest:** never saw him (`r params$folds` pitcher folds).
+- **LEAKY:** saw his *other* seasons (leave one season out, pitchers not separated).
+- **IN-SAMPLE:** saw every season, the graded one included (trained on everyone, the way a
+  model fit on all the data and then used to grade that same data would be).
+
+Five numbers per grade, on one shared sample per group (`r params$career_mode`-mode runs):
+
+- **r with this season's ERA-:** the descriptive test.
+- **r with career ERA-:** his innings-weighted ERA- over his other 2020-2026 seasons, leaving
+  out both the graded season and next season (next season is what's being predicted).
+- **r with next-season ERA-:** the forecasting test.
+- **Next-season R² alone,** and **adds beyond career ERA-:** the next-season R² a grade adds
+  on top of career ERA- (cross-validated by pitcher).
+
+**What a leak looks like:** seeing the graded season itself mostly inflates *this season's*
+numbers. Much of a single season is noise, and memorizing noise doesn't carry over, so the
+next-season number barely moves. A model that's genuinely better at reading pitches should
+gain on next season about as much as on this season.
+
+Ours are shown **as is** and **re-weighted** (a multiple linear model on the components, as in
+section 5), for both the split-up chain and the run-value target.
+
+```{r, results = "asis"}
+f3 <- function(x) ifelse(is.na(x), "-", sprintf("%.3f", x))
+if (nrow(ce_results) == 0) {
+  cat("*No model with both an honest and a leaky version in", params$career_mode, "mode yet.*\n")
+} else {
+  for (k in unique(ce_results$category)) {
+    res <- filter(ce_results, category == k)
+    main <- filter(ce_main, category == k) |> arrange(match(kind, leak_levels))
+    outside <- res |> filter(kind == "outside")
+    career <- res |> filter(kind == "benchmark", str_starts(grade, "Career"))
+    cat("\n\n## ", categories[[k]], "\n\n", sep = "")
+    cat(format(res$pitcher_seasons[1], big.mark = ","), "pitcher-seasons.\n\n")
+
+    cat('::: {.answer}\n\n')
+    if (nrow(main) > 0) {
+      cat(sprintf("**Our %s, as it sees more of the pitcher** (%s):\n\n",
+                  str_to_lower(main$grade[1]), paste(main$kind, collapse = " → ")))
+      cat(sprintf("- this season's ERA-: %s\n", paste(f3(main$r_now), collapse = " → ")))
+      cat(sprintf("- career ERA-: %s\n", paste(f3(main$r_career), collapse = " → ")))
+      cat(sprintf("- next-season ERA-: %s\n\n", paste(f3(main$r_next), collapse = " → ")))
+      if (!"IN-SAMPLE" %in% main$kind) {
+        cat("*No IN-SAMPLE version of this model yet; run its in-sample experiment to add one.*\n\n")
+      }
+    }
+    for (i in seq_len(nrow(outside))) {
+      cat(sprintf("- **%s:** this season %s, career %s, next season %s. Closest to our **%s** version.\n",
+                  outside$grade[i], f3(outside$r_now[i]), f3(outside$r_career[i]),
+                  f3(outside$r_next[i]), closest_version(k, outside[i, ])))
+    }
+    cat(sprintf("- **Career ERA- alone** explains next-season ERA- with R² %s.\n", f3(career$r2_alone)))
+    cat('\n:::\n\n')
+
+    res |>
+      mutate(order = match(kind, c("benchmark", "outside", leak_levels))) |>
+      arrange(order, desc(r_next)) |>
+      transmute(grade = if_else(kind %in% leak_levels, paste0("**", grade, "**"), grade),
+                version,
+                `r: this season's ERA-` = f3(r_now),
+                `r: career ERA-` = f3(r_career),
+                `r: next-season ERA-` = f3(r_next),
+                `next-season R² alone` = f3(r2_alone),
+                `adds beyond career ERA- (R²)` = f3(adds)) |>
+      knitr::kable(align = "llccccc") |>
+      print()
+    cat("\n\n")
+  }
+}
+```
+
+**How to read the chart:** each line is one grade across the three correlations. Our versions
+show how a leak changes the shape: the IN-SAMPLE line should stand out most on the left (this
+season). Compare the shape of the blue lines (FanGraphs / PitchingBot) with ours.
+
+```{r, fig.height = 5}
+if (nrow(ce_main) > 0) {
+  measures <- c(r_now = "This season's\nERA-", r_career = "Career ERA-\n(other seasons)",
+                r_next = "Next season's\nERA-")
+  bind_rows(ce_main, filter(ce_results, kind == "outside")) |>
+    mutate(group = factor(categories[category], levels = categories),
+           line = if_else(kind == "outside", grade, paste0("Ours, ", kind)),
+           colour = factor(if_else(kind == "outside", "FanGraphs / PitchingBot", paste0("Ours, ", kind)),
+                           levels = c(paste0("Ours, ", leak_levels), "FanGraphs / PitchingBot"))) |>
+    pivot_longer(names(measures), names_to = "measure", values_to = "r") |>
+    mutate(measure = factor(measures[measure], levels = measures)) |>
+    ggplot(aes(measure, r, colour = colour, group = line)) +
+    geom_line(linewidth = 0.9) +
+    geom_point(size = 2.5) +
+    geom_text(aes(label = line), data = function(d) filter(d, measure == last(levels(measure))),
+              hjust = -0.1, size = 3, show.legend = FALSE) +
+    facet_wrap(~ group) +
+    scale_colour_manual(values = c("Ours, honest" = "#7f8c8d", "Ours, LEAKY" = "#e67e22",
+                                   "Ours, IN-SAMPLE" = "#c0392b",
+                                   "FanGraphs / PitchingBot" = "#2e86c1"), drop = FALSE) +
+    scale_x_discrete(expand = expansion(add = c(0.3, 1.2))) +
+    labs(x = NULL, y = "Correlation (higher = better grade goes with lower ERA-)", colour = NULL,
+         title = "Leak profile: our main model as it sees more of the pitcher, vs. outside grades") +
+    theme_minimal() +
+    theme(legend.position = "bottom")
+}
+```
+
+# Appendix
+
+## Unweighted versions
+
+The same four tests with every pitcher (or pitch) counted equally.
+
+```{r, results = "asis"}
+scoreboard_unweighted <- grade_info |>
+  select(key) |>
+  left_join(select(pitch_stability, key, pitch = r), by = "key") |>
+  left_join(select(overall_stability, key, overall = r), by = "key") |>
+  left_join(select(wide(descriptive, "r"), key, era_now = `ERA-`), by = "key") |>
+  left_join(select(wide(predictive, "r"), key, era_next = `next ERA-`), by = "key")
+
+category_tabs(level = 3, what = "Each row is one grade, scored on all four tests, unweighted.", function(k) {
+  leaderboard(
+    scoreboard_unweighted, category = k,
+    columns = scoreboard_columns,
+    benchmarks = wide(predictive_baselines, "r") |>
+      transmute(name = baselines[key], era_next = `next ERA-`)
+  )
+})
+```
+
+## FanGraphs data
+
+```{r}
+fangraphs |>
+  summarise(pitchers = n(), innings = round(sum(ip)),
+            with_stuff_plus = sum(!is.na(stuff_plus)), with_bot = sum(!is.na(bot_ovr)),
+            league_xera = round(weighted.mean(xera, ip, na.rm = TRUE), 2),
+            .by = season) |>
+  arrange(season) |>
+  knitr::kable()
+```
+
+**xERA-** is built here: each pitcher's xERA divided by that season's innings-weighted league
+xERA, times 100. Unlike FanGraphs' ERA-, FIP- and xFIP-, it is **not park-adjusted**.
+
+## How the grades were made
+
+### Our runs
+
+```{r}
+our_models |>
+  transmute(model = label, run_id, created = format(created, "%Y-%m-%d %H:%M"),
+            features = lengths(features), minutes) |>
+  knitr::kable()
+```
+
+`clean_old_runs(delete = TRUE)` deletes the old versions. They'd then drop out of this report.
+
+```{r}
+describe_run <- function(config, info) {
+  c(
+    config$name, config$mode,
+    describe_seasons(config$train_seasons), describe_seasons(config$test_seasons),
+    folds_of(config), format(info$test_pitchers, big.mark = ","),
+    format(info$test_rows, big.mark = ","),
+    format(lab$modes[[config$mode]]$max_train_rows, big.mark = ",", scientific = FALSE),
+    length(info$features_used),
+    config$pipeline, config$structure,
+    if (isTRUE(info$grade_uses_counts)) "each pitch's actual count" else "count-neutral",
+    paste(info$minutes, "min")
+  )
+}
+run_table <- tibble(
+  setting = c("Experiment", "Mode", "Training seasons", "Scored seasons",
+              "Pitcher folds", "Pitchers scored", "Pitches scored",
+              "Max training rows per model", "Features", "Pipeline", "Model structure",
+              "Grade run values", "Training time")
+)
+for (i in seq_len(nrow(our_models))) {
+  run_table[[our_models$label[i]]] <- describe_run(our_models$config[[i]], our_models$info[[i]])
+}
+knitr::kable(run_table)
+```
+
+With `r params$folds` pitcher folds, every pitcher belongs to one fixed group (by player ID).
+For each group, all five models are trained on every **other** pitcher's pitches from
+`r params$seasons` and then score this group's pitches in every season. Each pitcher-season
+grade therefore comes from models that never saw that pitcher in any season. Grades are put on
+the 100 scale **within each season**.
+
+### Features
+
+"yes" marks the features each run used.
+
+```{r}
+group_of <- function(column) {
+  hit <- names(feature_groups)[map_lgl(feature_groups, function(g) column %in% g)]
+  if (length(hit) == 0) "(single column)" else hit[1]
+}
+descriptions <- c(
+  release_speed = "Velocity at release (mph)",
+  ivb = "Induced vertical break (in), gravity removed",
+  hb = "Horizontal break (in); lefties mirrored so negative = arm side",
+  release_spin_rate = "Spin rate (rpm)",
+  spin_axis = "Spin axis (degrees); lefties mirrored",
+  spin_per_mph = "Spin rate / velocity",
+  release_pos_x = "Horizontal release point (ft); lefties mirrored",
+  release_pos_z = "Release height (ft)",
+  release_extension = "Extension toward the plate (ft)",
+  vaa = "Vertical approach angle at the plate (degrees)",
+  haa = "Horizontal approach angle at the plate (degrees); lefties mirrored",
+  arm_angle = "Arm angle (degrees)",
+  velo_diff = "Velocity minus the pitcher's primary fastball (season average)",
+  hb_diff = "Horizontal break minus the primary fastball",
+  ivb_diff = "Induced vertical break minus the primary fastball",
+  axis_diff = "Spin axis minus the primary fastball (wrapped to -180..180)",
+  pitch_type = "Statcast pitch type (categorical)",
+  plate_x_batter = "Horizontal location from the batter's view (ft); + = inside",
+  x_edge_dist = "Inches from the nearest side edge of the zone; negative = inside the zone",
+  inside_half = "Pitch is on the batter's inside half",
+  hb_resid = "Horizontal break beyond what the arm angle predicts for the pitch type (in)",
+  ivb_resid = "Vertical break beyond what the arm angle predicts for the pitch type (in)",
+  plate_z = "Height at the plate (ft)",
+  plate_z_norm = "Height relative to the batter's zone (0 = bottom, 1 = top)",
+  balls = "Balls in the count",
+  strikes = "Strikes in the count",
+  stand_R = "Batter is right-handed",
+  same_hand = "Batter and pitcher same hand (platoon)",
+  zone_dist = "Inches outside the strike zone"
+)
+all_features <- unique(unlist(our_models$features))
+feature_table_out <- tibble(feature = all_features) |>
+  mutate(group = map_chr(feature, group_of),
+         description = coalesce(descriptions[feature], ""))
+for (i in seq_len(nrow(our_models))) {
+  feature_table_out[[our_models$label[i]]] <-
+    if_else(all_features %in% our_models$features[[i]], "yes", "")
+}
+knitr::kable(feature_table_out)
+```
+
+`r dropped <- unique(unlist(map(our_models$info, "features_dropped"))); if (length(dropped) > 0) paste("Left out for having no data in the training seasons:", paste(dropped, collapse = ", ")) else "No features were left out."`
+
+### XGBoost settings
+
+```{r}
+settings_of <- function(config) {
+  params_used <- if (is.character(config$params)) param_presets[[config$params]] else config$params
+  c(map_chr(params_used, as.character),
+    tuning = config$tuning,
+    preset = if (is.character(config$params)) config$params else "custom")
+}
+settings <- map(our_models$config, settings_of)
+same_settings <- all(map_lgl(settings, identical, settings[[1]]))
+
+settings_table <- tibble(setting = names(settings[[1]]))
+if (same_settings) {
+  settings_table$value <- unname(settings[[1]])
+} else {
+  for (i in seq_len(nrow(our_models))) {
+    settings_table[[our_models$label[i]]] <- unname(settings[[i]][settings_table$setting])
+  }
+}
+settings_table |>
+  bind_rows(tibble(
+    setting = c("objective (probability models)", "objective (xwOBA model)",
+                "eval_metric", "tree_method", "nrounds (cap)", "early_stopping_rounds",
+                "early-stopping data"),
+    !!names(settings_table)[2] := c("binary:logistic", "reg:squarederror", "logloss / rmse",
+                                     "hist (XGBoost default)", "10000", "50",
+                                     "15% of each fold's training pitchers, held out")
+  )) |>
+  mutate(across(everything(), function(x) coalesce(x, ""))) |>
+  knitr::kable()
+```
+
+`r if (same_settings) "All of our runs use these same settings." else "**Note:** our runs don't all use the same XGBoost settings (one column per run)."`
+
+Trees per model (chosen by early stopping), across the folds:
+
+```{r}
+map(seq_len(nrow(our_models)), function(i) {
+  mutate(our_models$info[[i]]$models, run = our_models$label[i])
+}) |>
+  list_rbind() |>
+  summarise(models = n(), mean_trees = mean(trees), min_trees = min(trees),
+            max_trees = max(trees), mean_training_rows = mean(train_rows),
+            .by = c(run, component)) |>
+  show_table(0)
+```
+
+## Caveats
+
+- **The groups aren't perfectly matched.** Our no-location model still knows the count and
+  batter side, which Stuff+ and botStf may handle differently. botOvr is built from stuff and
+  *command* rather than raw location.
+- **Our models train on every season**, other pitchers' 2021–2026 pitches included, to grade
+  2020. No pitcher's own pitches are ever used to grade him, but the models know the league as
+  a whole, including later seasons.
+- **xERA- isn't park-adjusted**, while ERA-, FIP- and xFIP- are.
+- **Different minimum samples.** FanGraphs' published grades use their own thresholds. Here every
+  grade is compared on the same pitcher-seasons or pitcher-pitches.
+- **Quick vs. full.** In quick mode each model trains on at most
+  `r format(lab$modes$quick$max_train_rows, big.mark = ",", scientific = FALSE)` pitches. A full-mode run should be
+  somewhat sharper.

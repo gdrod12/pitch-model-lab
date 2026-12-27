@@ -1,0 +1,794 @@
+---
+title: "Diagnosing our grade: which components are signal, and how should they be weighted?"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    theme: cosmo
+params:
+  # Rebuild with build_reports() after source("lab.R"); it uses the full-mode runs
+  # and writes reports/diagnose_components.html.
+  mode: "quick"              # "quick" or "full" runs
+  in_sample_mode: "quick"    # which all_seasons_in_sample run to use
+  fangraphs_file: "extra_data/fangraphs_data.csv"
+  min_ip: 30                 # min innings, this season AND next, for ERA- comparisons
+  min_pitches: 200           # min pitches for a pitcher-season grade
+  alpha_min_pitches: 500     # min pitches for the Cronbach's alpha sample
+  alpha_items: 10            # pitches split into this many random groups ("items")
+  cv_folds: 10               # pitcher folds for cross-validating the ERA- model
+  curve_sizes: [25, 50, 100, 200, 300, 400, 600, 800]   # pitches, for the reliability curves
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.width = 10, fig.height = 4.5)
+
+# Knitting starts a fresh R session: load the lab if it isn't loaded
+if (!exists("run_catalog", mode = "function")) {
+  suppressPackageStartupMessages({
+    library(tidyverse)
+    library(xgboost)
+  })
+  for (file in sort(list.files("R", pattern = "\\.R$", full.names = TRUE))) source(file)
+  if (file.exists("my_tests.R")) source("my_tests.R")
+  source("experiments.R")
+}
+
+show_table <- function(df, digits = 3) {
+  df |>
+    mutate(across(where(is.numeric), function(x) round(x, digits))) |>
+    knitr::kable()
+}
+
+# Pearson correlation, optionally weighted
+cor_w <- function(x, y, w = NULL) {
+  if (is.null(w)) w <- rep(1, length(x))
+  ok <- !is.na(x) & !is.na(y) & !is.na(w)
+  x <- x[ok]; y <- y[ok]; w <- w[ok] / sum(w[ok])
+  if (length(x) < 10) return(NA_real_)
+  mx <- sum(w * x); my <- sum(w * y)
+  sum(w * (x - mx) * (y - my)) / sqrt(sum(w * (x - mx)^2) * sum(w * (y - my)^2))
+}
+```
+
+```{r compute, include = FALSE}
+# ---- Which runs ----------------------------------------------------------------
+run_names <- c(
+  full      = "all_seasons_20_folds",
+  blind     = "all_seasons_20_folds_blind",
+  full_z    = "all_seasons_20_folds_edges_z",
+  direct    = "all_seasons_20_folds_direct",
+  direct_blind = "all_seasons_20_folds_direct_blind",
+  leaky     = "leaky_direct_season_folds",
+  leaky_chain = "leaky_chain_season_folds",
+  leaky_blind = "leaky_blind_season_folds",
+  leaky_direct_blind = "leaky_direct_blind_season_folds",
+  pure      = "pure_stuff_20_folds",
+  blind_break = "all_seasons_20_folds_blind_break",
+  full_break = "all_seasons_20_folds_break",
+  blind_contact_rv = "all_seasons_20_folds_blind_contact_rv",
+  full_contact_rv = "all_seasons_20_folds_contact_rv",
+  blind_grouped = "all_seasons_20_folds_blind_grouped",
+  full_grouped = "all_seasons_20_folds_grouped",
+  leaky_pure = "leaky_pure_stuff_season_folds",
+  in_sample = "all_seasons_in_sample"
+)
+run_labels <- c(
+  full      = "Full model",
+  blind     = "No-location model",
+  full_z    = "Full model + plate_z",
+  direct    = "Full model, run-value target",
+  direct_blind = "No-location model, run-value target",
+  leaky     = "Full model, run-value target, LEAKY (season folds)",
+  leaky_chain = "Full model, LEAKY (season folds)",
+  leaky_blind = "No-location model, LEAKY (season folds)",
+  leaky_direct_blind = "No-location model, run-value target, LEAKY (season folds)",
+  pure      = "Pure stuff model (no count, batter or location)",
+  blind_break = "No-location model + break vs. expected",
+  full_break = "Full model + break vs. expected",
+  blind_contact_rv = "No-location model, run value on contact",
+  full_contact_rv = "Full model, run value on contact",
+  blind_grouped = "No-location model, separate models by pitch group",
+  full_grouped = "Full model, separate models by pitch group",
+  leaky_pure = "Pure stuff model, LEAKY (season folds)",
+  in_sample = "Full model, IN-SAMPLE (diagnostic)"
+)
+# The in-sample run can use its own mode: in quick mode each model sees only a
+# small sample of each pitcher's pitches, which makes memorizing him hard
+mode_of <- function(tag) if (tag == "in_sample") params$in_sample_mode else params$mode
+run_labels[["in_sample"]] <- paste0("Full model, IN-SAMPLE (", params$in_sample_mode, " mode, diagnostic)")
+run_names <- run_names[map_lgl(names(run_names), function(tag) {
+  run_names[[tag]] %in% names(experiments) &&
+    run_is_complete(run_id_for(run_names[[tag]], mode_of(tag)))
+})]
+if (!"full" %in% names(run_names)) {
+  stop("Run all_seasons_20_folds in ", params$mode, " mode first.", call. = FALSE)
+}
+
+components <- c("swing", "called_strike", "whiff", "in_play", "xwoba", "count", "interaction")
+component_labels <- c(
+  swing = "Swing (gets swings)", called_strike = "Called strike (on takes)",
+  whiff = "Whiff (on swings)", in_play = "In play (on contact)",
+  xwoba = "Contact quality (balls in play)", count = "Count (counts pitched in)",
+  interaction = "Interaction (pieces combining)", total = "Total grade (our xRV)",
+  actual = "Actual run value (results)"
+)
+all_parts <- c(components, "total", "actual")
+
+# ---- Per run: pitcher-season components + Cronbach's alpha -------------------
+# Cronbach's alpha: each pitcher-season's pitches are split at random into
+# `alpha_items` groups. Each group's average is one "item" (like one question on
+# a test). Alpha is high when the groups agree, i.e. when the season's number
+# reflects the pitcher rather than which pitches happened to land where.
+cronbach_alpha <- function(items) {
+  k <- ncol(items)
+  k / (k - 1) * (1 - sum(apply(items, 2, var)) / var(rowSums(items)))
+}
+
+season_tables <- list()
+alpha_tables  <- list()
+curve_tables  <- list()
+half_tables   <- list()
+for (tag in names(run_names)) {
+  run <- load_run(resolve_run(run_names[[tag]], mode_of(tag)))
+  if (run$config$pipeline %in% c("chain", "chain_rv")) {
+    pitches <- pitch_contributions(run) |>
+      mutate(total_runs  = -(xrv - mean(xrv)),
+             actual_runs = -(delta_run_exp - mean(delta_run_exp, na.rm = TRUE)),
+             .by = game_year) |>
+      mutate(interaction_runs = total_runs - (swing_runs + called_strike_runs + whiff_runs +
+                                                in_play_runs + xwoba_runs + count_runs)) |>
+      select(game_year, pitcher, all_of(paste0(all_parts, "_runs")))
+  } else {
+    # Run-value target: one model, so only the total (no components)
+    pitches <- run$predictions |>
+      filter(!is.na(xrv)) |>
+      mutate(total_runs  = -(xrv - mean(xrv)),
+             actual_runs = -(delta_run_exp - mean(delta_run_exp, na.rm = TRUE)),
+             .by = game_year) |>
+      select(game_year, pitcher, total_runs, actual_runs)
+  }
+  parts_here <- intersect(all_parts, str_remove(names(pitches), "_runs$"))
+  rm(run); gc()
+
+  # Pitcher-season averages, runs saved per 100 pitches
+  season_tables[[tag]] <- pitches |>
+    summarise(pitches = n(),
+              across(ends_with("_runs"), function(v) 100 * mean(v, na.rm = TRUE)),
+              .by = c(game_year, pitcher)) |>
+    filter(pitches >= params$min_pitches) |>
+    rename_with(function(x) str_remove(x, "_runs$"), ends_with("_runs"))
+
+  # Cronbach's alpha, per component
+  set.seed(2026)
+  items <- pitches |>
+    filter(n() >= params$alpha_min_pitches, .by = c(game_year, pitcher)) |>
+    mutate(item = sample(rep_len(seq_len(params$alpha_items), n())), .by = c(game_year, pitcher)) |>
+    summarise(across(ends_with("_runs"), function(v) mean(v, na.rm = TRUE)), n = n(),
+              .by = c(game_year, pitcher, item))
+  season_pitches <- items |> summarise(n = sum(n), .by = c(game_year, pitcher))
+  mean_pitches <- mean(season_pitches$n)
+
+  alpha_tables[[tag]] <- map(parts_here, function(part) {
+    wide <- items |>
+      select(game_year, pitcher, item, value = all_of(paste0(part, "_runs"))) |>
+      pivot_wider(names_from = item, values_from = value) |>
+      select(-game_year, -pitcher) |>
+      as.matrix()
+    wide <- wide[complete.cases(wide), , drop = FALSE]
+    alpha <- cronbach_alpha(wide)
+    # Spearman-Brown: reliability of ONE pitch, then pitches needed for 0.70
+    # a component that never varies (e.g. count, in a count-neutral grade) has no alpha
+    if (!is.finite(alpha)) return(tibble(part = part, alpha = NA_real_, pitches_for_0.70 = NA_real_))
+    one_pitch <- alpha / (mean_pitches - (mean_pitches - 1) * alpha)
+    tibble(part = part, alpha = alpha,
+           pitches_for_0.70 = if (one_pitch > 0) 0.7 * (1 - one_pitch) / (0.3 * one_pitch) else NA_real_)
+  }) |>
+    list_rbind() |>
+    mutate(run = tag, pitcher_seasons = nrow(season_pitches), mean_pitches = mean_pitches)
+
+  # Reliability curve: for each sample size n, take 2n random pitches from every
+  # pitcher-season that has them, split into two halves of n, and correlate
+  # the halves across pitcher-seasons. That r is the reliability of n pitches.
+  set.seed(2027)
+  curve_tables[[tag]] <- map(params$curve_sizes, function(n) {
+    sampled <- pitches |>
+      filter(n() >= 2 * n, .by = c(game_year, pitcher)) |>
+      slice_sample(n = 2 * n, by = c(game_year, pitcher)) |>
+      mutate(half = rep_len(1:2, n()), .by = c(game_year, pitcher)) |>
+      summarise(across(ends_with("_runs"), function(v) mean(v, na.rm = TRUE)),
+                .by = c(game_year, pitcher, half))
+    if (n_distinct(paste(sampled$game_year, sampled$pitcher)) < 30) return(NULL)
+    map(parts_here, function(part) {
+      wide <- sampled |>
+        select(game_year, pitcher, half, value = all_of(paste0(part, "_runs"))) |>
+        pivot_wider(names_from = half, values_from = value, names_prefix = "h")
+      tibble(part = part, pitches = n, r = cor(wide$h1, wide$h2, use = "complete.obs"),
+             pitcher_seasons = nrow(wide))
+    }) |>
+      list_rbind()
+  }) |>
+    list_rbind() |>
+    mutate(run = tag)
+
+  # Split halves of the whole season, for the scatter plots
+  set.seed(2028)
+  half_tables[[tag]] <- pitches |>
+    filter(n() >= params$alpha_min_pitches, .by = c(game_year, pitcher)) |>
+    mutate(half = sample(rep_len(1:2, n())), .by = c(game_year, pitcher)) |>
+    summarise(across(ends_with("_runs"), function(v) 100 * mean(v, na.rm = TRUE)),
+              .by = c(game_year, pitcher, half)) |>
+    pivot_longer(ends_with("_runs"), names_to = "part", values_to = "value") |>
+    mutate(part = str_remove(part, "_runs$")) |>
+    pivot_wider(names_from = half, values_from = value, names_prefix = "half_") |>
+    mutate(run = tag)
+  rm(pitches, items); gc()
+}
+alphas <- list_rbind(alpha_tables)
+curves <- list_rbind(curve_tables)
+halves <- list_rbind(half_tables)
+
+# ---- FanGraphs -----------------------------------------------------------------
+fangraphs_raw <- read_csv(params$fangraphs_file, show_col_types = FALSE, name_repair = "unique_quiet")
+first_named <- function(df, name) {
+  hits <- names(df)[names(df) == name | startsWith(names(df), paste0(name, "..."))]
+  df[[hits[1]]]
+}
+true_innings <- function(ip) floor(ip) + round((ip %% 1) * 10) / 3
+as_rate <- function(x) {
+  x <- if (is.character(x)) parse_number(x) else x
+  if (max(x, na.rm = TRUE) > 1.5) x / 100 else x
+}
+fangraphs <- tibble(
+  pitcher       = fangraphs_raw$MLBAMID,
+  game_year     = first_named(fangraphs_raw, "Season"),
+  ip            = true_innings(first_named(fangraphs_raw, "IP")),
+  era_minus     = fangraphs_raw$`ERA-`,
+  fip_minus     = fangraphs_raw$`FIP-`,
+  xfip_minus    = fangraphs_raw$`xFIP-`,
+  k_minus_bb    = as_rate(fangraphs_raw$`K%`) - as_rate(fangraphs_raw$`BB%`),
+  stuff_plus    = fangraphs_raw$`Stuff+`,
+  pitching_plus = fangraphs_raw$`Pitching+`,
+  bot_ovr       = first_named(fangraphs_raw, "botOvr")
+) |>
+  filter(!is.na(pitcher)) |>
+  distinct(pitcher, game_year, .keep_all = TRUE)
+
+next_season <- fangraphs |>
+  transmute(pitcher, game_year = game_year - 1, ip_next = ip, era_next = era_minus)
+
+# Pitcher-seasons with this season's components AND next season's ERA-
+with_next <- function(tag) {
+  season_tables[[tag]] |>
+    inner_join(fangraphs, by = c("pitcher", "game_year")) |>
+    inner_join(next_season, by = c("pitcher", "game_year")) |>
+    filter(ip >= params$min_ip, ip_next >= params$min_ip, !is.na(era_next)) |>
+    mutate(weight = pmin(ip, ip_next))
+}
+
+# ---- 1. In-sample vs honest ------------------------------------------------------
+common <- reduce(
+  imap(run_names, function(n, tag) {
+    with_next(tag) |> select(game_year, pitcher, !!tag := total)
+  }),
+  inner_join, by = c("game_year", "pitcher")
+) |>
+  inner_join(with_next("full") |> select(game_year, pitcher, weight, era_next, era_minus,
+                                         fip_minus, xfip_minus, k_minus_bb, stuff_plus,
+                                         pitching_plus, bot_ovr),
+             by = c("game_year", "pitcher")) |>
+  filter(!is.na(stuff_plus), !is.na(pitching_plus))
+
+# flip: +1 when higher = better (grades), -1 when lower = better (ERA- etc.)
+benchmarks <- c(stuff_plus = 1, pitching_plus = 1, bot_ovr = 1, k_minus_bb = 1,
+                xfip_minus = -1, fip_minus = -1, era_minus = -1)
+benchmark_labels <- c(stuff_plus = "Stuff+ (FanGraphs)", pitching_plus = "Pitching+ (FanGraphs)",
+                      bot_ovr = "botOvr (PitchingBot)", k_minus_bb = "This season's K-BB%",
+                      xfip_minus = "This season's xFIP-", fip_minus = "This season's FIP-",
+                      era_minus = "This season's ERA-")
+# For each predictor (signed so higher = better):
+#   r_same_era / r_same_fip  same-season ERA- / FIP-
+#   r_luck                   "luck" (FIP- minus ERA-: sequencing, BABIP, defense),
+#                            after taking out FIP-. Pitch characteristics barely
+#                            predict luck, so an honest grade sits near 0. A
+#                            model that has seen the pitcher's own outcomes can
+#                            pick it up: that's the leak signature.
+#   r_next_era               next-season ERA-
+common <- common |> mutate(luck = fip_minus - era_minus)
+partial_luck <- function(x) {
+  ok <- complete.cases(x, common$luck, common$fip_minus, common$weight)
+  w <- common$weight[ok]
+  rx <- resid(lm(x[ok] ~ common$fip_minus[ok], weights = w))
+  rl <- resid(lm(common$luck[ok] ~ common$fip_minus[ok], weights = w))
+  cor_w(rx, rl, w)
+}
+leak_row <- function(x, label, ours, stat = FALSE) {
+  tibble(predictor = label, ours = ours,
+         r_same_era = if (stat) NA_real_ else -cor_w(x, common$era_minus, common$weight),
+         r_same_fip = if (stat) NA_real_ else -cor_w(x, common$fip_minus, common$weight),
+         r_luck     = if (stat) NA_real_ else partial_luck(x),
+         r_next_era = -cor_w(x, common$era_next, common$weight))
+}
+in_sample_table <- bind_rows(
+  imap(run_names, function(n, tag) leak_row(common[[tag]], run_labels[[tag]], TRUE)) |> list_rbind(),
+  imap(benchmarks, function(flip, b) {
+    leak_row(flip * common[[b]], benchmark_labels[[b]], FALSE,
+             stat = b %in% c("xfip_minus", "fip_minus", "era_minus"))
+  }) |> list_rbind()
+) |>
+  arrange(desc(r_next_era))
+
+# Next-season ERA- by season pair: if old seasons were graded with models that
+# had seen later seasons, a grade would forecast best for OLD pairs
+pair_columns <- c(set_names(names(run_names), run_labels[names(run_names)]),
+                  "Pitching+" = "pitching_plus", "Stuff+" = "stuff_plus",
+                  "this season's xFIP-" = "xfip_minus")
+by_season_pair <- common |>
+  mutate(pair = paste0(game_year, " to ", game_year + 1)) |>
+  group_by(pair) |>
+  summarise(pitchers = n(),
+            across(all_of(unname(pair_columns)),
+                   function(x) -cor_w(if (cur_column() == "xfip_minus") -x else x, era_next, weight)),
+            .groups = "drop") |>
+  rename(any_of(pair_columns))
+
+# ---- 3. Each component: stability and relation to ERA- -------------------------
+component_table <- function(tag) {
+  seasons <- season_tables[[tag]]
+  pairs <- seasons |>
+    inner_join(seasons |> mutate(game_year = game_year - 1),
+               by = c("pitcher", "game_year"), suffix = c("", "_next")) |>
+    mutate(w = pmin(pitches, pitches_next))
+  era <- with_next(tag)
+  map(all_parts, function(part) {
+    tibble(
+      part = part,
+      sd = sd(seasons[[part]]),
+      year_to_year = cor_w(pairs[[part]], pairs[[paste0(part, "_next")]], pairs$w),
+      same_season_era = -cor_w(era[[part]], era$era_minus, era$weight),
+      next_season_era = -cor_w(era[[part]], era$era_next, era$weight)
+    )
+  }) |>
+    list_rbind()
+}
+
+# ---- 4. A next-season ERA- model that weights each component ---------------------
+# Weighted linear regression: next ERA- ~ the seven components (runs per 100).
+# Cross-validated by pitcher (each pitcher's seasons are all in the same fold),
+# so the learned weights are judged on pitchers they never saw.
+cv_predict <- function(data, formula) {
+  folds <- pitcher_fold(data$pitcher, params$cv_folds)
+  predictions <- rep(NA_real_, nrow(data))
+  for (k in unique(folds)) {
+    fit <- lm(formula, data = data[folds != k, ], weights = weight)
+    predictions[folds == k] <- predict(fit, newdata = data[folds == k, ])
+  }
+  predictions
+}
+
+component_formula <- as.formula(paste("era_next ~", paste(components, collapse = " + ")))
+
+model_results <- function(tag) {
+  data <- with_next(tag) |>
+    filter(if_all(all_of(c(components, "stuff_plus", "pitching_plus", "k_minus_bb", "xfip_minus")),
+                  function(v) !is.na(v)))
+  # Leave out components that never vary in this run (e.g. count, in a
+  # count-neutral grade): there's nothing to weight
+  used <- components[map_dbl(components, function(p) sd(data[[p]])) > 1e-9]
+  component_formula <- as.formula(paste("era_next ~", paste(used, collapse = " + ")))
+  # Our grade as is: every component counts once (their sum)
+  total_fit <- lm(era_next ~ total, data = data, weights = weight)
+  weights_fit <- lm(component_formula, data = data, weights = weight)
+  coefs <- summary(weights_fit)$coefficients
+
+  weights <- tibble(
+    part = used,
+    coef = coefs[used, "Estimate"],
+    se = coefs[used, "Std. Error"],
+    sd = map_dbl(used, function(p) sd(data[[p]]))
+  ) |>
+    mutate(relative_weight = coef / coef(total_fit)[["total"]],
+           # dividing by a negative coefficient flips the ends of the range
+           end_1 = (coef - 1.96 * se) / coef(total_fit)[["total"]],
+           end_2 = (coef + 1.96 * se) / coef(total_fit)[["total"]],
+           low = pmin(end_1, end_2), high = pmax(end_1, end_2),
+           effect_of_1_sd = -coef * sd) |>
+    select(-end_1, -end_2)
+
+  # Cross-validated accuracy (r between prediction and actual next ERA-)
+  score <- function(pred) cor_w(pred, data$era_next, data$weight)
+  models <- list(
+    "Our grade as is (equal weights)"          = era_next ~ total,
+    "Learned component weights"                = component_formula,
+    "Stuff+ alone"                             = era_next ~ stuff_plus,
+    "Pitching+ alone"                          = era_next ~ pitching_plus,
+    "This season's K-BB% + xFIP-"              = era_next ~ k_minus_bb + xfip_minus,
+    "Learned weights + K-BB% + xFIP-"          = update(component_formula, . ~ . + k_minus_bb + xfip_minus),
+    "Stuff+ + K-BB% + xFIP-"                   = era_next ~ stuff_plus + k_minus_bb + xfip_minus,
+    "Learned weights + Stuff+"                 = update(component_formula, . ~ . + stuff_plus),
+    "Learned weights + Pitching+"              = update(component_formula, . ~ . + pitching_plus)
+  )
+  accuracy <- imap(models, function(f, name) {
+    tibble(model = name, cv_r = score(cv_predict(data, f)))
+  }) |>
+    list_rbind()
+
+  list(weights = weights, accuracy = accuracy, n = nrow(data))
+}
+models <- map(set_names(intersect(c("full", "blind", "blind_break", "full_break", "blind_contact_rv", "full_contact_rv", "blind_grouped", "full_grouped", "pure", "full_z"), names(run_names))), model_results)
+
+# ---- 5. Each grade + this season's ERA- / FIP- / xFIP- --------------------------
+# Next ERA- ~ grade + stat, for every grade x stat pair, cross-validated by
+# pitcher, all on the same pitcher-seasons (`common`).
+pair_grades <- c(set_names(run_labels[names(run_names)], names(run_names)),
+                 stuff_plus = "Stuff+ (FanGraphs)", pitching_plus = "Pitching+ (FanGraphs)",
+                 bot_ovr = "botOvr (PitchingBot)")
+pair_stats <- c(none = "Grade alone", era_minus = "+ ERA-", fip_minus = "+ FIP-",
+                xfip_minus = "+ xFIP-")
+pair_data <- common |>
+  filter(if_all(all_of(c(names(pair_grades), "era_minus", "fip_minus", "xfip_minus")),
+                function(v) !is.na(v)))
+
+pair_score <- function(terms) {
+  formula <- as.formula(paste("era_next ~", paste(terms, collapse = " + ")))
+  cor_w(cv_predict(pair_data, formula), pair_data$era_next, pair_data$weight)
+}
+stat_alone <- map_dbl(names(pair_stats)[-1], function(s) pair_score(s)) |>
+  set_names(names(pair_stats)[-1])
+pairs_table <- expand_grid(grade = names(pair_grades), stat = names(pair_stats)) |>
+  mutate(cv_r = map2_dbl(grade, stat, function(g, s) pair_score(if (s == "none") g else c(g, s))),
+         gain = if_else(stat == "none", NA_real_, cv_r - stat_alone[stat]))
+```
+
+**Built** `r format(Sys.time(), "%Y-%m-%d %H:%M")` from the **`r params$mode`** runs:
+`r paste(run_labels[names(run_names)], collapse = ", ")`.
+
+# The short version
+
+```{r, results = "asis"}
+full_alpha <- alphas |> filter(run == "full")
+best_alpha <- full_alpha |> filter(part %in% components) |> slice_max(alpha, n = 1)
+worst_alpha <- full_alpha |> filter(part %in% components) |> slice_min(alpha, n = 1)
+w <- models$full$weights
+over  <- w |> filter(relative_weight < 0.5) |> pull(part)
+under <- w |> filter(relative_weight > 1.5) |> pull(part)
+acc <- models$full$accuracy
+acc_of <- function(m) acc$cv_r[acc$model == m]
+
+bullets <- c(
+  sprintf("**Most reliable component:** %s (alpha %.2f). **Least reliable:** %s (alpha %.2f).",
+          component_labels[[best_alpha$part]], best_alpha$alpha,
+          component_labels[[worst_alpha$part]], worst_alpha$alpha),
+  if (length(over) > 0) sprintf("**Probably over-weighted in our grade** (learned weight under half of what our grade gives it): %s.",
+                                paste(component_labels[over], collapse = "; ")),
+  if (length(under) > 0) sprintf("**Probably under-weighted** (learned weight over 1.5x): %s.",
+                                 paste(component_labels[under], collapse = "; ")),
+  sprintf("**Re-weighting** the components changes next-season ERA- accuracy from %.3f (our grade as is) to %.3f (learned weights, cross-validated). Stuff+ alone gets %.3f.",
+          acc_of("Our grade as is (equal weights)"), acc_of("Learned component weights"),
+          acc_of("Stuff+ alone")),
+  if ("in_sample" %in% names(run_names)) {
+    r_in <- in_sample_table$r_next_era[in_sample_table$predictor == run_labels[["in_sample"]]]
+    r_full <- in_sample_table$r_next_era[in_sample_table$predictor == run_labels[["full"]]]
+    sprintf("**In-sample test:** training on the pitchers it grades moves our full model from %.3f to %.3f on next-season ERA- (Pitching+: %.3f).",
+            r_full, r_in, in_sample_table$r_next_era[in_sample_table$predictor == "Pitching+ (FanGraphs)"])
+  }
+)
+cat(paste0("- ", bullets, collapse = "\n"), "\n")
+```
+
+# 1. The in-sample test
+
+Our grades are **honest**: a pitcher is always graded by models that never saw any of his
+pitches (20 pitcher folds). The **in-sample** run is trained on every pitcher it grades. If
+it predicts next season much better than the honest version, then a model can partly
+memorize pitchers. Their release point, extension and movement are nearly unique, like a
+fingerprint. That would mean in-sample grades (possibly FanGraphs') get an edge we
+shouldn't copy.
+
+All on the same `r nrow(common)` pitcher-season pairs, innings-weighted, signed so higher =
+better:
+
+- **same-season ERA- / FIP-:** how descriptive the grade is.
+- **luck (net of FIP-):** correlation with FIP- minus ERA- (sequencing, BABIP, defense) after
+  taking out FIP-.
+  - Luck barely carries over from year to year, and pitch characteristics barely predict it,
+    so an **honest grade sits near 0** here.
+  - A model that has seen the pitcher's own results can pick it up. That's the **leak
+    signature**.
+  - Compare our in-sample run with our honest run. If in-sample moves away from 0 and honest
+    doesn't, the test works. Then see where Pitching+ sits.
+- **next-season ERA-:** the forecasting test.
+
+```{r}
+in_sample_table |>
+  transmute(predictor = if_else(ours, paste0("**", predictor, "**"), predictor),
+            `same-season ERA-` = r_same_era, `same-season FIP-` = r_same_fip,
+            `luck (net of FIP-)` = r_luck, `next-season ERA-` = r_next_era) |>
+  mutate(across(where(is.numeric), function(x) round(x, 3))) |>
+  knitr::kable(align = "lcccc")
+```
+
+**By season pair** (r with next-season ERA-). If a grade's older seasons came from a model that
+had already seen the following season, it would forecast noticeably better for older pairs
+than for the newest one:
+
+```{r}
+by_season_pair |> show_table()
+```
+
+**Caveat:** in quick mode each model trains on at most
+`r format(lab$modes$quick$max_train_rows, big.mark = ",", scientific = FALSE)` pitches, a small
+slice of each pitcher's season. That makes memorizing a pitcher hard, so a quick-mode
+in-sample run understates any leak. For the real test, run
+`run_experiment("all_seasons_in_sample", mode = "full")` (5 models) and set
+`in_sample_mode: "full"`.
+
+`r if (!"in_sample" %in% names(run_names)) "*The in-sample run isn't done yet: run_experiment(\"all_seasons_in_sample\") to fill this in.*" else ""`
+
+# 2. Cronbach's alpha: how reliable is each component?
+
+**What it measures:** each pitcher-season's pitches are split at random into
+`r params$alpha_items` groups, and each group's average is treated like one question on a test.
+**Alpha** is how well the groups agree, from 0 to 1. It's high when a season's number reflects
+the pitcher, and low when it mostly reflects which pitches happened to be thrown when.
+
+- **0.7 or more** is the usual bar for a dependable measure.
+- **Pitches for 0.70** estimates how many pitches it takes to reach that bar (Spearman-Brown).
+  It's the component's "stabilization point".
+- Sample: pitcher-seasons with at least `r params$alpha_min_pitches` pitches
+  (`r alphas$pitcher_seasons[1]` of them, averaging `r round(alphas$mean_pitches[1])` pitches).
+- "Actual run value" is the results themselves, for contrast. It shows how noisy outcomes are
+  compared with our expected values.
+
+```{r}
+alphas |>
+  mutate(run = run_labels[run], part = factor(component_labels[part], levels = component_labels)) |>
+  select(part, run, alpha) |>
+  pivot_wider(names_from = run, values_from = alpha) |>
+  arrange(part) |>
+  show_table()
+```
+
+Pitches needed for alpha 0.70:
+
+```{r}
+alphas |>
+  mutate(run = run_labels[run], part = factor(component_labels[part], levels = component_labels)) |>
+  select(part, run, pitches_for_0.70) |>
+  pivot_wider(names_from = run, values_from = pitches_for_0.70) |>
+  arrange(part) |>
+  show_table(0)
+```
+
+```{r, fig.height = 5}
+alphas |>
+  mutate(run = factor(run_labels[run], levels = run_labels),
+         part = factor(component_labels[part], levels = rev(component_labels))) |>
+  ggplot(aes(alpha, part, fill = run)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  geom_vline(xintercept = 0.7, linetype = "dashed", colour = "grey40") +
+  scale_x_continuous(limits = c(min(0, min(alphas$alpha)), 1)) +
+  labs(x = "Cronbach's alpha (dashed line: 0.70)", y = NULL, fill = NULL,
+       title = "Reliability of each component over a season") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+## How fast each component becomes reliable
+
+For each sample size, two random sets of that many pitches are drawn from the same
+pitcher-season and compared across pitchers. The **height of the line** is how much two samples
+of that size agree (split-half reliability). **Where it crosses the dashed 0.70 line** is
+roughly the component's stabilization point. Steep, early-rising lines are components you can
+trust from small samples. Bigger samples need pitchers with at least twice that many pitches,
+so the right end of each line rests on fewer, mostly starting, pitchers.
+
+```{r, fig.height = 9}
+curves |>
+  mutate(run = factor(run_labels[run], levels = run_labels),
+         part = factor(component_labels[part], levels = component_labels)) |>
+  ggplot(aes(pitches, r, colour = run)) +
+  geom_hline(yintercept = 0.7, linetype = "dashed", colour = "grey40") +
+  geom_hline(yintercept = 0, colour = "grey80") +
+  geom_line(linewidth = 0.8, alpha = 0.75) +
+  geom_point(size = 1.6, alpha = 0.75) +
+  facet_wrap(~ part, ncol = 3) +
+  scale_y_continuous(limits = c(min(0, min(curves$r, na.rm = TRUE)), 1)) +
+  labs(x = "Pitches in each sample", y = "Agreement between two samples (r)", colour = NULL,
+       title = "Reliability by sample size, for each component",
+       subtitle = "Dashed line: 0.70") +
+  theme_minimal() +
+  theme(legend.position = "bottom", strip.text = element_text(face = "bold"))
+```
+
+Pitcher-seasons behind each point (the same for every component):
+
+```{r}
+curves |>
+  distinct(run, pitches, pitcher_seasons) |>
+  filter(run == names(run_names)[1]) |>
+  select(pitches, pitcher_seasons) |>
+  knitr::kable()
+```
+
+## Split halves, for each component (full model)
+
+Each dot is one pitcher-season (at least `r params$alpha_min_pitches` pitches), split at random
+into two halves. Across: runs saved per 100 pitches in one half. Up: the other half.
+**A tight diagonal cloud** means the component measures the pitcher. **A round blob** means
+it's mostly noise. The r in each panel is the split-half correlation for half a season. Alpha
+above is higher because it describes the full season.
+
+```{r, fig.height = 9}
+half_r <- halves |>
+  filter(run == "full") |>
+  summarise(r = cor(half_1, half_2, use = "complete.obs"),
+            x = quantile(half_1, 0.02, na.rm = TRUE), y = quantile(half_2, 0.98, na.rm = TRUE),
+            .by = part) |>
+  mutate(part = factor(component_labels[part], levels = component_labels))
+
+halves |>
+  filter(run == "full") |>
+  mutate(part = factor(component_labels[part], levels = component_labels)) |>
+  ggplot(aes(half_1, half_2)) +
+  geom_abline(slope = 1, intercept = 0, colour = "grey60", linetype = "dashed") +
+  geom_point(alpha = 0.25, size = 0.8, colour = "#2c3e50") +
+  geom_smooth(method = "lm", se = FALSE, colour = "#c0392b", linewidth = 0.8) +
+  geom_text(data = half_r, aes(x = x, y = y, label = sprintf("r = %.2f", r)),
+            hjust = 0, vjust = 1, size = 3.5, fontface = "bold") +
+  facet_wrap(~ part, ncol = 3, scales = "free") +
+  labs(x = "One half of the season (runs saved per 100 pitches)",
+       y = "The other half", title = "Split halves, for each component (full model)") +
+  theme_minimal() +
+  theme(strip.text = element_text(face = "bold"))
+```
+
+# 3. Each component: does it carry over, and does it track ERA-?
+
+For each component, in runs saved per 100 pitches:
+
+- **sd:** how much it varies between pitchers, i.e. how much it moves the grade.
+- **year_to_year:** the same pitcher, this season vs next.
+- **same_season_era / next_season_era:** correlation with ERA- (sign flipped, so positive =
+  saves runs = lower ERA-).
+
+A component with a big **sd** but a **next_season_era** near 0 moves the grade a lot without
+helping it forecast. That's the kind of component to weight down.
+
+```{r, results = "asis"}
+for (tag in intersect(c("full", "blind", "blind_break", "full_break", "blind_contact_rv", "full_contact_rv", "blind_grouped", "full_grouped", "pure", "full_z"), names(run_names))) {
+  cat("\n\n**", run_labels[[tag]], "**\n\n", sep = "")
+  component_table(tag) |>
+    mutate(part = component_labels[part]) |>
+    show_table() |>
+    print()
+}
+```
+
+# 4. A next-season ERA- model that weights each component
+
+Our grade adds the seven components with **equal weight** (it's their sum). This section asks:
+if we let the data choose a weight for each component, what does it pick, and does it forecast
+better?
+
+**How:** a weighted linear regression of next-season ERA- on the seven components (runs per
+100 pitches), weighted by innings (the smaller of the two seasons).
+
+- **Cross-validated by pitcher:** all of a pitcher's seasons fall in the same one of
+  `r params$cv_folds` folds, so every accuracy number comes from pitchers the weights were
+  never fit on.
+- **relative_weight:** each component's learned weight divided by the weight the total grade
+  gets in the same regression.
+  - **1** means the component is weighted about right in our grade.
+  - **0** means it doesn't help forecast at all.
+  - **2** means it deserves double.
+  - **low / high** is a rough 95% range.
+- **effect_of_1_sd:** how many points of next-season ERA- a 1-SD better component is worth
+  (positive = better).
+
+```{r, results = "asis"}
+for (tag in names(models)) {
+  cat("\n\n## ", run_labels[[tag]], "\n\n", sep = "")
+  cat(models[[tag]]$n, "pitcher-seasons with at least", params$min_ip,
+      "IP in back-to-back seasons.\n\n**Learned weights:**\n\n")
+  models[[tag]]$weights |>
+    mutate(part = component_labels[part]) |>
+    select(part, relative_weight, low, high, effect_of_1_sd) |>
+    show_table(2) |>
+    print()
+  cat("\n\n**Cross-validated accuracy** (r between the prediction and actual next-season ERA-):\n\n")
+  models[[tag]]$accuracy |>
+    show_table() |>
+    print()
+}
+```
+
+```{r, fig.height = 4.5}
+imap(models, function(m, tag) mutate(m$weights, run = run_labels[[tag]])) |>
+  list_rbind() |>
+  mutate(part = factor(component_labels[part], levels = rev(component_labels))) |>
+  ggplot(aes(relative_weight, part, colour = run)) +
+  geom_vline(xintercept = c(0, 1), linetype = c("solid", "dashed"), colour = "grey50") +
+  geom_pointrange(aes(xmin = low, xmax = high), position = position_dodge(width = 0.6)) +
+  labs(x = "Learned weight relative to our grade (dashed = same as now, 0 = useless)",
+       y = NULL, colour = NULL, title = "How much each component should count, for forecasting ERA-") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+**Reading the bottom rows of the accuracy table:**
+
+- "Learned weights + Stuff+" shows whether our components add anything to Stuff+.
+- "Learned weights + K-BB% + xFIP-" shows whether they add anything to the pitcher's own line.
+
+If adding our components barely moves the number, Stuff+ already contains what we capture.
+
+# 5. Each grade together with this season's ERA-, FIP- or xFIP-
+
+A forecaster wouldn't use a pitch grade alone. They'd combine it with the pitcher's actual
+line. So for every grade, this fits a two-variable model, **next-season ERA- ~ grade +
+this season's stat**, for ERA-, FIP- and xFIP-. Each is cross-validated by pitcher, and all
+use the same `r nrow(pair_data)` pitcher-seasons.
+
+**Cross-validated r with next-season ERA-:**
+
+```{r}
+pairs_table |>
+  mutate(grade = pair_grades[grade], stat = pair_stats[stat],
+         grade = if_else(str_detect(grade, "model"), paste0("**", grade, "**"), grade)) |>
+  select(grade, stat, cv_r) |>
+  pivot_wider(names_from = stat, values_from = cv_r) |>
+  bind_rows(tibble(grade = "*The stat alone (no grade)*", `Grade alone` = NA,
+                   `+ ERA-` = stat_alone[["era_minus"]], `+ FIP-` = stat_alone[["fip_minus"]],
+                   `+ xFIP-` = stat_alone[["xfip_minus"]])) |>
+  arrange(desc(`+ xFIP-`)) |>
+  mutate(across(where(is.numeric), function(x) round(x, 3))) |>
+  knitr::kable(align = "lcccc")
+```
+
+**What the grade adds** on top of the stat alone (the increase in r):
+
+```{r}
+pairs_table |>
+  filter(stat != "none") |>
+  mutate(grade = pair_grades[grade], stat = pair_stats[stat],
+         grade = if_else(str_detect(grade, "model"), paste0("**", grade, "**"), grade)) |>
+  select(grade, stat, gain) |>
+  pivot_wider(names_from = stat, values_from = gain) |>
+  arrange(desc(`+ xFIP-`)) |>
+  mutate(across(where(is.numeric), function(x) round(x, 3))) |>
+  knitr::kable(align = "lccc")
+```
+
+```{r, fig.height = 4.5}
+pairs_table |>
+  filter(stat != "none") |>
+  mutate(grade = factor(pair_grades[grade], levels = rev(pair_grades)),
+         stat = factor(pair_stats[stat], levels = pair_stats[-1]),
+         ours = names(pair_grades)[match(grade, pair_grades)] %in% names(run_names)) |>
+  ggplot(aes(gain, grade, colour = ours)) +
+  geom_vline(xintercept = 0, colour = "grey60") +
+  geom_point(size = 3) +
+  facet_wrap(~ stat) +
+  scale_colour_manual(values = c(`TRUE` = "#c0392b", `FALSE` = "grey40"), guide = "none") +
+  labs(x = "Increase in r with next-season ERA- from adding the grade", y = NULL,
+       title = "What each grade adds to this season's line", subtitle = "Ours in red") +
+  theme_minimal()
+```
+
+This is the most practical test in the report. A grade that adds the most on top of xFIP- or
+FIP- carries the most **new** information about next season.
+
+# Notes
+
+- **Linear and simple on purpose.** Seven weights on about `r models$full$n` pitcher-seasons
+  is a small model, and cross-validation by pitcher keeps it honest. A fancier model here
+  would mostly fit noise.
+- **The components overlap.** Swing, whiff and called strike move together, so their
+  individual weights are less certain than the total. The ranges show this.
+- **ERA- is noisy.** Even a perfect pitch grade wouldn't come close to r = 1 with next
+  season's ERA-. Compare the numbers with each other, not with 1.
+- **Quick vs. full.** In quick mode each model trains on at most
+  `r format(lab$modes[[params$mode]]$max_train_rows, big.mark = ",", scientific = FALSE)` pitches.
+  Less data mostly hurts the subtler components.

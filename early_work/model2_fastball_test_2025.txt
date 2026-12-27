@@ -1,0 +1,83 @@
+Model 2 experiment: arm angle x fastball shape/type (2025)
+Run: 2026-12-06 12:58:31.555963
+
+Question: does the pitcher's primary fastball profile (hb, ivb, type)
+improve predictions of non-fastball break beyond arm angle alone?
+
+Verdict: FAILED  (needed > 0.25 in average test RMSE improvement)
+Average improvement, hb:  -0.219 in
+Average improvement, ivb: -0.482 in
+
+Model 2 is not used. Final expected break comes from Model 1 (arm angle only).
+
+Test RMSE by pitch type (gain = Model 1 RMSE - Model 2 RMSE):
+# A tibble: 7 × 8
+  pitch_type     n hb_rmse_arm hb_rmse_fb ivb_rmse_arm ivb_rmse_fb  hb_gain
+  <chr>      <int>       <dbl>      <dbl>        <dbl>       <dbl>    <dbl>
+1 SL         20912        3.30       3.31         3.95        4.22 -0.00775
+2 CH         14025        3.08       3.15         3.62        3.67 -0.0659 
+3 ST          9133        3.89       4.03         4.07        4.32 -0.133  
+4 CU          7351        3.97       3.91         5.07        5.22  0.0548 
+5 FS          4316        4.88       5.03         4.36        4.48 -0.141  
+6 KC          2251        5.16       9.60         5.56       13.6  -4.44   
+7 SV           296        3.85       4.82         7.13        6.20 -0.963  
+  ivb_gain
+     <dbl>
+1  -0.275 
+2  -0.0521
+3  -0.257 
+4  -0.142 
+5  -0.119 
+6  -8.00  
+7   0.931 
+
+Selected stepwise models:
+# A tibble: 14 × 6
+   pitch_type target
+   <chr>      <chr> 
+ 1 SL         hb    
+ 2 CH         hb    
+ 3 ST         hb    
+ 4 CU         hb    
+ 5 FS         hb    
+ 6 KC         hb    
+ 7 SV         hb    
+ 8 SL         ivb   
+ 9 CH         ivb   
+10 ST         ivb   
+11 CU         ivb   
+12 FS         ivb   
+13 KC         ivb   
+14 SV         ivb   
+   formula                                                                       
+   <chr>                                                                         
+ 1 break_in ~ arm_angle * fb_hb * fb_ivb * fb_type                               
+ 2 break_in ~ arm_angle * fb_hb * fb_ivb * fb_type                               
+ 3 break_in ~ arm_angle * fb_hb * fb_ivb * fb_type                               
+ 4 break_in ~ arm_angle * fb_hb * fb_ivb * fb_type                               
+ 5 break_in ~ arm_angle * fb_hb * fb_ivb * fb_type                               
+ 6 break_in ~ arm_angle + fb_hb + fb_ivb + arm_angle:fb_hb + fb_hb:fb_ivb        
+ 7 break_in ~ arm_angle * fb_hb * fb_ivb                                         
+ 8 break_in ~ arm_angle * fb_hb * fb_ivb * fb_type                               
+ 9 break_in ~ arm_angle * fb_hb * fb_ivb * fb_type                               
+10 break_in ~ arm_angle * fb_hb * fb_ivb * fb_type                               
+11 break_in ~ arm_angle * fb_hb * fb_ivb * fb_type                               
+12 break_in ~ arm_angle + fb_hb + fb_ivb + fb_type + arm_angle:fb_hb + arm_angle…
+13 break_in ~ arm_angle * fb_hb * fb_ivb                                         
+14 break_in ~ arm_angle * fb_hb * fb_ivb                                         
+   n_terms r_squared     n
+     <int>     <dbl> <int>
+ 1      23    0.147  80245
+ 2      23    0.212  58557
+ 3      23    0.0666 45133
+ 4      23    0.378  38902
+ 5      15    0.179  17300
+ 6       5    0.227   9612
+ 7       7    0.482   2070
+ 8      23    0.173  80245
+ 9      23    0.393  58557
+10      23    0.164  45133
+11      23    0.297  38902
+12      10    0.284  17300
+13       7    0.279   9612
+14       7    0.370   2070

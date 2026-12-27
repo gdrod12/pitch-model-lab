@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Stuff+ leak report</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0b1726);--ink:light-dark(#10223a,#e8eef6);--mute:light-dark(#55667d,#9fb0c6);--sky:light-dark(#4fb3e8,#1d5f8a);--zone:light-dark(#eef6fc,#122338);--line:light-dark(#d5e2ee,#24384f);--or:#ff7a1a;--hon:light-dark(#8a97a8,#7d8ca0);--lk:light-dark(#2a6fdb,#5d9bff);--fgc:light-dark(#10223a,#f4f7fb);--card:light-dark(#fff,#0f1e31);--warm:light-dark(#fff3ea,#2a1e14)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16.5px/1.6 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:Outfit,Inter,sans-serif;line-height:1.12;margin:0 0 .5em}
+h1{font-size:clamp(32px,4.6vw,50px);max-width:22ch}h2{font-size:clamp(25px,3.2vw,34px);max-width:32ch}h3{font-size:19px;margin-top:1.4em}
+p,li{max-width:72ch}p{margin:0 0 1em}
+.band{padding:clamp(30px,4.5vw,64px) max(5vw,16px)}
+.in{max-width:1080px;margin:0 auto}
+.zone{background:var(--zone)}
+a{color:var(--lk)}
+.scroll{overflow-x:auto}
+.c{display:inline-block;padding:1px 8px;border-radius:99px;font-size:13px;font-weight:600;color:#fff;white-space:nowrap}
+.c.h{background:var(--hon)}.c.l{background:var(--lk)}.c.i{background:var(--or);color:#10223a}.c.f{background:var(--fgc);color:var(--bg)}.c.b{background:light-dark(#6b4fbb,#9d85f0)}
+.v{display:inline-block;padding:1px 8px;border-radius:4px;font-size:13px;font-weight:600;white-space:nowrap}
+.v.yes{background:var(--or);color:#10223a}.v.some{background:light-dark(#ffd8b8,#5a3a1c);color:var(--ink)}.v.no{background:var(--zone);color:var(--mute);border:1px solid var(--line)}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;margin:10px 0 6px}
+th,td{padding:9px 10px;text-align:right;border-bottom:1px solid var(--line);vertical-align:middle}
+th:first-child,td:first-child,th.l,td.l{text-align:left}
+th{font:600 14px/1.25 Inter,sans-serif;color:var(--mute);cursor:pointer;user-select:none}
+th:hover{color:var(--ink)}th[aria-sort=ascending]::after{content:" ▲";font-size:11px}th[aria-sort=descending]::after{content:" ▼";font-size:11px}
+th:focus-visible{outline:2px solid var(--lk);outline-offset:2px}
+tr.fg td{font-weight:600;background:var(--warm)}
+.cap{font-size:14px;color:var(--mute)}
+.look{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 16px;margin:14px 0;font-size:15.5px}
+.look b:first-child{color:var(--or)}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+@media(max-width:600px){table{font-size:13.5px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:9.5em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:9em;margin-inline-start:-9.5em;color:var(--mute)}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+
+<style>
+.hero{background:var(--sky);color:light-dark(#0b1726,#f1f6fb)}
+.by{font-size:15px;margin-bottom:22px}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:22px;margin-top:26px}
+.facts b{display:block;font:700 clamp(32px,4vw,44px)/1 Outfit,sans-serif;margin-bottom:6px}
+.facts span{font-size:15px}
+.hbars .bar{grid-template-columns:minmax(0,15em) minmax(0,1fr) 4em;font-size:16px}.hbars .bar i{height:24px}
+.hero .what{background:rgba(255,255,255,.22);border-radius:10px;padding:14px 18px;margin:6px 0 4px;max-width:78ch;font-size:16px}
+.hero .note{font-size:14px;opacity:.85;margin-top:8px}
+</style>
+<header class="band hero"><div class="in">
+<h1>Stuff+ isn't a fair benchmark: it behaves like a model that cheats</h1>
+<p class="by">Gavin Rodriguez · December 2026 · Statcast 2020-2026, every pitch</p>
+<p>I built my own pitch model and couldn't match Stuff+ honestly. Then I let my model cheat, and it matched Stuff+ almost exactly.</p>
+<div class="what"><b>What "cheating" means here.</b> A pitcher's release point, extension and movement are nearly unique to him, like a fingerprint. If a model has already trained on his pitches, it can recognize him and hand back how he actually did, instead of judging the pitch. An honest grade never lets the model see the pitcher it's grading. A cheating one does.</div>
+<div class="facts">
+<div><b>Stuff+ .383<br>Mine .319</b><span>How well each predicts a pitcher's ERA next season (a correlation: 0 = no link, 1 = perfect). Stuff+ is clearly better.</span></div>
+<div><b>Stuff+ .383<br>Cheating .385</b><span>Same test, but first I let my model train on the pitchers it grades. Recognizing them and remembering their results is enough to match Stuff+.</span></div>
+<div><b>Stuff+ +1.9<br>Mine +0.4</b><span>How many points higher each grade rates a pitcher in his luckiest seasons than his unluckiest (10 points = one standard deviation). Luck isn't in the pitch, so an honest grade shouldn't move.</span></div>
+</div>
+<h3 style="margin-top:34px">Predicting next season's ERA: the more my model cheats, the closer it gets to Stuff+</h3>
+<div class="hbars"><div class="bars"><div class="bar"><span>Honest: never saw this pitcher</span><i style="width:70.9%;background:var(--hon)"></i><em>.319</em></div><div class="bar"><span>Cheat 1: saw his other seasons</span><i style="width:82.9%;background:var(--lk)"></i><em>.373</em></div><div class="bar"><span>Cheat 2: saw all his seasons, this one too</span><i style="width:85.6%;background:var(--or)"></i><em>.385</em></div><div class="bar"><span>Stuff+</span><i style="width:85.1%;background:var(--fgc)"></i><em>.383</em></div></div></div>
+<p class="note">For reference, this season's xFIP- scores .326 on the same test. Same 1,724 pitcher-seasons for every bar.</p>
+</div></header>
+
+<style>
+.sum{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:30px}
+.sum ol{padding-left:1.2em;margin:0}.sum li{margin-bottom:10px}
+nav.scroll{display:flex;gap:6px 18px;white-space:nowrap;padding:12px max(5vw,16px);border-block:1px solid var(--line);font-size:15px}
+nav a{flex:none;text-decoration:none;color:var(--ink);font-weight:500}
+</style>
+<section class="band"><div class="in">
+<h2>Summary</h2>
+<div class="sum">
+<div>
+<h3 style="margin-top:0">What I found</h3>
+<ol>
+<li><b>Honest, my model predicts next season's ERA at .319.</b> Stuff+ gets .383. With location, mine gets .285 and Pitching+ .354. Nothing honest I tried got close.</li>
+<li><b>Cheating catches it up.</b> Letting my model see each pitcher's other seasons lifts it to .373. Letting it also see the season it grades lifts it to .385, level with Stuff+.</li>
+<li><b>Stuff+ matches my cheating model on five different tests at once,</b> within .005 on average. It's about 8× further from my best honest model.</li>
+<li><b>Stuff+ spikes in lucky seasons.</b> It tracks a pitcher's one-year luck more than any version of my model, even the cheating one.</li>
+<li><b>PitchingBot is milder.</b> botStf shows a weaker version of the same signs. botOvr looks honest, and my honest full model ties it.</li>
+</ol>
+</div>
+<div>
+<h3 style="margin-top:0">What it means</h3>
+<p>Stuff+ and Pitching+ shouldn't be the bar for an honest pitch model. Their numbers look like what you get when a model grades pitches it already learned from, and that inflates every test you'd judge them on. The fair comparison is honest model vs. honest model, and there my model ties botOvr and is within .033 of botStf (which itself shows leak signs).</p>
+<h3>What I'm doing next</h3>
+<p><b>1.</b> Build a third cheating version that refits on each season, to see if it reproduces Stuff+'s exact profile. <b>2.</b> Tune my XGBoost models, to test whether a better honest model closes the gap instead. <b>3.</b> Save FanGraphs' grades now and compare after their next update.</p>
+</div>
+</div>
+</div></section>
+
+<nav class="scroll" aria-label="Sections"><a href="#why">Why leaks matter</a><a href="#setup">The setup</a><a href="#f1">1. Catching up</a><a href="#f2">2. Same-season tell</a><a href="#f3">3. Fingerprint</a><a href="#f4">4. Luck spikes</a><a href="#f5">5. ERA changes</a><a href="#f6">6. Stability</a><a href="#f7">7. Season by season</a><a href="#bot">PitchingBot</a><a href="#score">Scorecard</a><a href="#grill">The skeptic's case</a><a href="#next">Next steps</a><a href="#methods">Methods</a></nav>
+
+<section class="band zone" id="why"><div class="in">
+<h2>Why a pitch model can cheat without anyone meaning it to</h2>
+<p>A pitch quality model learns what pitch traits (velocity, movement, release point, extension, spin) lead to good outcomes. The catch: those traits are nearly unique to each pitcher. Two pitchers almost never share a release point, extension and movement profile. To a flexible model like gradient boosting, a pitcher's pitches are a fingerprint.</p>
+<p>So if a pitcher's pitches are in the training data, the model can partly learn <i>who he is</i> and hand back his own results, instead of judging the pitch. That isn't measurement; it's memory. It makes a grade look great on every test, because the grade already knows the answer.</p>
+<p>The fix is simple: grade each pitcher with a model that never saw him. FanGraphs doesn't say whether it does this. Its primer describes the features and the run-value target, but not which seasons the model trained on, any hold-out, or whether past seasons' grades are out of sample. A RotoGraphs analysis in 2023 reported the models were trained on 2021-2022 data, seasons FanGraphs also publishes grades for.</p>
+</div></section>
+
+<section class="band" id="setup"><div class="in">
+<h2>The setup: one model, three amounts of cheating</h2>
+<p>My model predicts five things for every pitch (swing, called strike, whiff, ball in play, contact quality), each with its own XGBoost model, and combines them with run values into an expected run value. Pitcher grades are on a 100 scale (10 points = one standard deviation within the season). The no-location version is the fair comparison for Stuff+; the full version, with location, for Pitching+.</p>
+<p>I built each one three ways. The only difference is what the model got to see:</p>
+<div class="scroll"><table class="stack sortable"><thead><tr><th>Version</th><th class="l">What it saw</th><th class="l">How</th></tr></thead><tbody>
+<tr><td><span class="c h">Honest</span></td><td class="l">Never a pitch from the pitcher it grades</td><td class="l">Pitchers split into 20 groups; each graded by models trained on the other 19</td></tr>
+<tr><td><span class="c l">Cheat 1</span></td><td class="l">The pitcher's other seasons, not the graded one</td><td class="l">Leave one season out, pitchers mixed</td></tr>
+<tr><td><span class="c i">Cheat 2</span></td><td class="l">Everything, including the graded season</td><td class="l">Train on all data, grade the same data</td></tr>
+</tbody></table></div>
+<p class="cap">Numbers in this report are correlations (r) with ERA-, flipped so higher is better. Gaps under about .02 are noise; .05 or more is big. Unless noted, tests use the 1,724 pitcher-seasons with 30+ IP in back-to-back seasons, innings-weighted.</p>
+</div></section>
+
+<style>
+.bars{display:grid;gap:8px;margin:12px 0 4px}
+.bar{display:grid;grid-template-columns:minmax(0,10em) minmax(0,1fr) 4.5em;gap:10px;align-items:center;font-size:15px}
+.bar i{display:block;height:18px;border-radius:3px}
+.bar em{font-style:normal;font-weight:600;text-align:right;font-variant-numeric:tabular-nums}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:36px}
+</style>
+<section class="band zone" id="f1"><div class="in">
+<h2>1. Honest, my model falls short of FanGraphs. Cheating catches it up</h2>
+<p>Next season's ERA- is the fair test: nothing about next season can be memorized. Across every honest version I built (pure stuff, run-value target, extra break features, separate models by pitch type, quick and full mode), the best no-location model reaches .318 and the best full model .299. Stuff+ gets .383 and Pitching+ .358.</p>
+<div class="two">
+<div>
+<h3>Stuff+ vs. my no-location model</h3>
+<div class="scroll"><table class="sortable"><thead><tr><th>Version</th><th>Matches this season's ERA</th><th>Predicts next season's ERA</th></tr></thead><tbody>
+<tr><td><span class="c h">Honest</span></td><td>.328</td><td>.319</td></tr>
+<tr><td><span class="c l">Cheat 1</span></td><td>.364</td><td>.373</td></tr>
+<tr><td><span class="c i">Cheat 2</span></td><td>.396</td><td>.385</td></tr>
+<tr class="fg"><td><span class="c f">Stuff+</span></td><td>.424</td><td>.383</td></tr>
+</tbody></table></div>
+<div class="bars"><div class="bar"><span>Honest</span><i style="width:70.9%;background:var(--hon)"></i><em>.319</em></div><div class="bar"><span>Cheat 1</span><i style="width:82.9%;background:var(--lk)"></i><em>.373</em></div><div class="bar"><span>Cheat 2</span><i style="width:85.6%;background:var(--or)"></i><em>.385</em></div><div class="bar"><span>Stuff+</span><i style="width:85.1%;background:var(--fgc)"></i><em>.383</em></div></div>
+</div>
+<div>
+<h3>Pitching+ vs. my full model</h3>
+<div class="scroll"><table class="sortable"><thead><tr><th>Version</th><th>Matches this season's ERA</th><th>Predicts next season's ERA</th></tr></thead><tbody>
+<tr><td><span class="c h">Honest</span></td><td>.378</td><td>.285</td></tr>
+<tr><td><span class="c l">Cheat 1</span></td><td>.409</td><td>.331</td></tr>
+<tr><td><span class="c i">Cheat 2</span></td><td>.442</td><td>.348</td></tr>
+<tr class="fg"><td><span class="c f">Pitching+</span></td><td>.456</td><td>.354</td></tr>
+</tbody></table></div>
+<div class="bars"><div class="bar"><span>Honest</span><i style="width:63.3%;background:var(--hon)"></i><em>.285</em></div><div class="bar"><span>Cheat 1</span><i style="width:73.6%;background:var(--lk)"></i><em>.331</em></div><div class="bar"><span>Cheat 2</span><i style="width:77.3%;background:var(--or)"></i><em>.348</em></div><div class="bar"><span>Pitching+</span><i style="width:78.7%;background:var(--fgc)"></i><em>.354</em></div></div>
+</div>
+</div>
+<p class="look"><b>Takeaway:</b> Honest, my model predicts next season at .319 (Stuff+ .383) and .285 (Pitching+ .354). Fully cheating, it gets .385 and .348: level with Stuff+ and nearly level with Pitching+.</p>
+</div></section>
+
+<section class="band" id="f2"><div class="in">
+<h2>2. The same-season tell: only a model that saw the season matches FanGraphs on it</h2>
+<p>Cheat 1 and Cheat 2 differ in one way: Cheat 2 also saw the season it grades. A season's results are part noise (sequencing, defense, balls finding holes). A model trained on them soaks some of it up, which makes the grade "describe" that season unusually well but doesn't help next season.</p>
+<div class="scroll"><table class="sortable"><thead><tr><th>How well it matches this season's ERA</th><th>No-location model vs. Stuff+</th><th>Full model vs. Pitching+</th></tr></thead><tbody>
+<tr><td><span class="c h">Honest</span></td><td>.328</td><td>.378</td></tr>
+<tr><td><span class="c l">Cheat 1</span> (didn't see this season)</td><td>.364</td><td>.409</td></tr>
+<tr><td><span class="c i">Cheat 2</span> (saw this season)</td><td>.396</td><td>.442</td></tr>
+<tr class="fg"><td><span class="c f">FanGraphs</span></td><td>.424</td><td>.456</td></tr>
+</tbody></table></div>
+<p class="look"><b>Takeaway:</b> Predicting next season, Cheat 1 and Cheat 2 both catch FanGraphs (section 1). Matching this season, only Cheat 2 gets close: Cheat 1 is .06 behind Stuff+ and .05 behind Pitching+. That's the signature of a grade that saw the season it's grading.</p>
+</div></section>
+
+<section class="band zone" id="f3"><div class="in">
+<h2>3. The fingerprint: five numbers, and FanGraphs matches the cheating model on all of them</h2>
+<p>One matching number could be a coincidence, so I compared five at once: correlation with this season's ERA-, with the pitcher's career ERA- (his other seasons, excluding this one and next), with next season's ERA-, next-season R² on its own, and R² added beyond career ERA-. Then the average distance from FanGraphs across all five.</p>
+<div class="scroll"><table class="stack sortable"><thead><tr><th>Compared with</th><th class="l">My closest version</th><th>Average difference from FanGraphs</th><th>My best honest version's difference</th><th>How many times closer</th></tr></thead><tbody>
+<tr><td>Stuff+</td><td class="l"><span class="c i">Cheat 2</span> no-location</td><td>.005</td><td>.042</td><td>8×</td></tr>
+<tr><td>Pitching+</td><td class="l"><span class="c i">Cheat 2</span> run-value</td><td>.005</td><td>.046</td><td>9×</td></tr>
+</tbody></table></div>
+<p class="cap">For Stuff+ alone one Cheat 1 version also reaches .007, so the fingerprint says "saw the pitcher"; test 2 says "saw the graded season too".</p>
+</div></section>
+
+<style>
+.dv{display:grid;gap:7px;margin:14px 0}
+.dr{display:grid;grid-template-columns:minmax(0,14em) minmax(0,1fr) 4em;gap:10px;align-items:center;font-size:15px}
+.dr .t{position:relative;height:18px;background:linear-gradient(var(--line),var(--line)) center/1px 100% no-repeat}
+.dr .t i{position:absolute;top:0;height:18px;border-radius:3px}
+.dr em{font-style:normal;font-weight:600;text-align:right;font-variant-numeric:tabular-nums}
+</style>
+<section class="band" id="f4"><div class="in">
+<h2>4. The biggest problem: Stuff+ jumps in a pitcher's lucky seasons</h2>
+<p>Some seasons a pitcher's ERA is much better or worse than his skills suggest. I measured that luck as xFIP- minus ERA-. Pitch physics can't see luck, so an honest grade shouldn't jump in a pitcher's lucky year. A grade from a model that learned that season's results will jump, then fall back the next year.</p>
+<p>For each pitcher-season with a qualified season before and after (569 of them), I took the grade's <b>bump</b>: that season's grade minus the average of the seasons around it, in standard deviations. Then I checked how bumps line up with luck.</p>
+<div class="dv" id="luckbars" aria-label="Correlation of grade bumps with luck"></div>
+<div class="scroll"><table class="stack sortable" id="t-luck"><thead><tr><th class="l">Grade</th><th class="l">Type</th><th>Bump vs. luck (r)</th><th>Lucky 50 minus unlucky 50 (SD)</th></tr></thead><tbody></tbody></table></div>
+<p class="look"><b>Takeaway:</b> Stuff+ tracks luck +.069 more than my honest no-location model (90% range +.020 to +.118) and +.076 more than my pure stuff model (+.020 to +.133). It even beats my Cheat 2 model by +.046, which is borderline. The test works: my Cheat 2 model tracks luck more than my honest one (+.023, range +.006 to +.042). Pitching+ shows nothing here.</p>
+<p>Why would Stuff+ beat even my Cheat 2 model? Cheat 2 trains on all seasons at once, so it mostly learns each pitcher's career and spreads one season's luck thin. A model refit on each season would soak up that season's luck fully. That's what the next run tests.</p>
+<p class="cap">The individual cases are noisy (Ryne Stanek's lucky 2022: Stuff+ up 0.58 SD, my honest model up 0.15; but Josh Hader's lucky 2023: Stuff+ down 0.19). Averages are what count. With FIP- minus ERA- as the luck measure instead, Stuff+ still sits about .05 above my honest model. My grades in this test are the re-weighted versions.</p>
+</div></section>
+
+<section class="band zone" id="f5"><div class="in">
+<h2>5. Stuff+ and Pitching+ follow each season's ERA more than physics can explain</h2>
+<p>When a pitcher's ERA- changes from one season to the next, how much does his grade change with it? Some of that is real: pitchers gain velocity or add pitches. My pure stuff model, which sees only pitch physics, sets the baseline for what physics can explain. 994 back-to-back pitcher-seasons.</p>
+<div class="scroll"><table class="stack sortable"><thead><tr><th class="l">Grade</th><th class="l">Type</th><th>Change in grade vs. change in ERA- (r)</th></tr></thead><tbody>
+<tr class="fg"><td class="l">Pitching+</td><td class="l"><span class="c f">FanGraphs</span></td><td>.310</td></tr>
+<tr><td class="l">My no-location model</td><td class="l"><span class="c i">Cheat 2</span></td><td>.304</td></tr>
+<tr><td class="l">My full model</td><td class="l"><span class="c i">Cheat 2</span></td><td>.289</td></tr>
+<tr class="fg"><td class="l">Stuff+</td><td class="l"><span class="c f">FanGraphs</span></td><td>.288</td></tr>
+<tr><td class="l">My no-location model</td><td class="l"><span class="c h">Honest</span></td><td>.279</td></tr>
+<tr><td class="l">botOvr</td><td class="l"><span class="c b">PitchingBot</span></td><td>.276</td></tr>
+<tr><td class="l">My full model</td><td class="l"><span class="c h">Honest</span></td><td>.272</td></tr>
+<tr><td class="l">botStf</td><td class="l"><span class="c b">PitchingBot</span></td><td>.258</td></tr>
+<tr><td class="l">My pure stuff model (physics only)</td><td class="l"><span class="c h">Honest</span></td><td>.220</td></tr>
+</tbody></table></div>
+<p class="look"><b>Takeaway:</b> Stuff+ follows ERA changes +.068 more than pure physics (range +.025 to +.110); Pitching+ +.038 more than my honest full model (+.007 to +.073). My Cheat 2 models also sit above their honest twins, so the test responds to cheating.</p>
+<p class="cap">Why compare Stuff+ to pure stuff and not my no-location model? Stuff+ is described as using only physical pitch traits. My no-location model also knows the count and batter side, which adds about .06 here, partly because good seasons put pitchers in good counts more often.</p>
+</div></section>
+
+<section class="band" id="f6"><div class="in">
+<h2>6. Stuff+ is the least stable grade of all</h2>
+<p>Year to year, Stuff+ correlates with itself at .802, lower than every version of my model (.838 to .889) and botStf (.846). A noisier honest model would be worse at <i>everything</i>. Stuff+ is the least stable grade but the best at describing the current season (.439 vs ERA-). Knowing each season's results, then forgetting them the next year, produces exactly that combination.</p>
+<div class="scroll"><table class="stack sortable"><thead><tr><th class="l">Grade</th><th>Year-to-year stability</th><th>This season's ERA-</th><th>Next season's ERA-</th></tr></thead><tbody>
+<tr class="fg"><td class="l">Stuff+</td><td>.802</td><td>.439</td><td>.383</td></tr>
+<tr><td class="l">botStf</td><td>.846</td><td>.360</td><td>.351</td></tr>
+<tr><td class="l">My honest no-location</td><td>.865</td><td>.343</td><td>.318</td></tr>
+<tr><td class="l">My honest pure stuff</td><td>.873</td><td>.287</td><td>.260</td></tr>
+<tr><td class="l">My Cheat 1 no-location</td><td>.849</td><td>.368</td><td>.372</td></tr>
+<tr><td class="l">My Cheat 2 no-location</td><td>.872</td><td>.410</td><td>.383</td></tr>
+</tbody></table></div>
+<p class="cap">This-season column uses all 2,989 pitcher-seasons with 30+ IP. Pitching+ (.698) is exactly as stable as my honest full model (.698), so this point is about Stuff+ only.</p>
+</div></section>
+
+<section class="band zone" id="f7"><div class="in">
+<h2>7. Season by season: Stuff+'s edge is largest in the reported training years</h2>
+<p>If 2021-22 grades came from a model trained on 2021-22, Stuff+ should look extra good in those seasons. Edge = Stuff+'s correlation with that season's ERA- minus my honest model's.</p>
+<div class="scroll"><table class="stack sortable"><thead><tr><th>Season</th><th>Stuff+ edge</th><th>Pitching+ edge</th></tr></thead><tbody>
+<tr><td>2020 (60 games)</td><td>−.049</td><td>+.060</td></tr>
+<tr class="fg"><td>2021 (reported training)</td><td>+.075</td><td>+.122</td></tr>
+<tr class="fg"><td>2022 (reported training)</td><td>+.060</td><td>+.089</td></tr>
+<tr><td>2023</td><td>+.017</td><td>+.080</td></tr>
+<tr><td>2024</td><td>+.014</td><td>+.074</td></tr>
+<tr><td>2025</td><td>+.075</td><td>+.069</td></tr>
+</tbody></table></div>
+<p class="look"><b>Takeaway:</b> The pattern points the right way, but 2025 breaks it for Stuff+ and it isn't statistically clear (2021-22 minus 2023-25: +.032, 90% range −.013 to +.076). Supporting evidence only.</p>
+</div></section>
+
+<section class="band" id="bot"><div class="in">
+<h2>PitchingBot: botStf shows weaker leak signs, botOvr looks honest</h2>
+<p>I ran every test on PitchingBot too. It splits in two:</p>
+<ul>
+<li><b>botStf</b> jumps in lucky seasons (+.038; +.053 over my pure stuff model, range +.013 to +.096; lucky-minus-unlucky gap 0.14 SD vs. Stuff+'s 0.19). It follows ERA changes more than pure physics (+.037, range +.007 to +.068). Its edge over my honest model also grows with career length (+.104, range +.012 to +.194), a leak sign Stuff+ doesn't show. It predicts next season at .351, between my honest model (.318) and Cheat 1 (.372).</li>
+<li><b>botOvr</b> doesn't jump with luck (−.033), follows ERA changes like my honest model (.276 vs .272), and predicts next season at .294, the same as my honest full model (.291). Its edge grows with career length (+.101), the one sign against it.</li>
+</ul>
+<p class="look"><b>Takeaway:</b> botOvr is the cleanest benchmark in the set, and my honest full model ties it. botStf is ahead of my no-location model by .033 but shows enough leak signs that some of that edge is suspect too.</p>
+</div></section>
+
+<section class="band zone" id="score"><div class="in">
+<h2>Scorecard: every grade on every leak test</h2>
+<p class="cap">Click any column to sort. "Leak sign" means the grade behaves like my cheating models on that test, beyond the honest baseline.</p>
+<div class="scroll"><table class="stack sortable"><thead><tr><th class="l">Grade</th><th>Next season r</th><th class="l">Matches my cheating model</th><th class="l">Same-season tell</th><th class="l">Luck spikes</th><th class="l">Follows ERA changes</th><th class="l">Low stability</th><th class="l">Grows with career</th></tr></thead><tbody>
+<tr><td class="l"><b>Stuff+</b></td><td>.383</td><td class="l"><span class="v yes">leak sign</span></td><td class="l"><span class="v yes">leak sign</span></td><td class="l"><span class="v yes">strong</span></td><td class="l"><span class="v yes">leak sign</span></td><td class="l"><span class="v yes">leak sign</span></td><td class="l"><span class="v no">no</span></td></tr>
+<tr><td class="l"><b>Pitching+</b></td><td>.358</td><td class="l"><span class="v yes">leak sign</span></td><td class="l"><span class="v yes">leak sign</span></td><td class="l"><span class="v no">no</span></td><td class="l"><span class="v yes">leak sign</span></td><td class="l"><span class="v no">no</span></td><td class="l"><span class="v no">no</span></td></tr>
+<tr><td class="l"><b>botStf</b></td><td>.351</td><td class="l"><span class="v some">partly</span></td><td class="l"><span class="v no">no</span></td><td class="l"><span class="v some">some</span></td><td class="l"><span class="v some">some</span></td><td class="l"><span class="v no">no</span></td><td class="l"><span class="v yes">leak sign</span></td></tr>
+<tr><td class="l"><b>botOvr</b></td><td>.294</td><td class="l"><span class="v no">no</span></td><td class="l"><span class="v no">no</span></td><td class="l"><span class="v no">no</span></td><td class="l"><span class="v no">no</span></td><td class="l"><span class="v no">no</span></td><td class="l"><span class="v yes">leak sign</span></td></tr>
+<tr><td class="l">My honest no-location</td><td>.318</td><td class="l">–</td><td class="l">–</td><td class="l"><span class="v no">no</span></td><td class="l"><span class="v no">baseline</span></td><td class="l"><span class="v no">no</span></td><td class="l">–</td></tr>
+<tr><td class="l">My honest full</td><td>.291</td><td class="l">–</td><td class="l">–</td><td class="l"><span class="v no">no</span></td><td class="l"><span class="v no">baseline</span></td><td class="l"><span class="v no">no</span></td><td class="l">–</td></tr>
+</tbody></table></div>
+<p class="cap">"Grows with career" tests whether a grade's edge is bigger for pitchers with long careers. It didn't clearly catch my own cheating models either (only 103 pitcher-seasons in the shortest group), so a "no" there means little.</p>
+</div></section>
+
+<style>
+.qa{display:grid;gap:14px;margin-top:14px}
+.qa div{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 18px}
+.qa h3{margin:0 0 .4em;font-size:17px}
+.qa p{margin:0;font-size:15.5px}
+</style>
+<section class="band" id="grill"><div class="in">
+<h2>The skeptic's case, and my answers</h2>
+<p>Here's every objection I'd raise if someone else showed me this, and where it leaves the argument.</p>
+<div class="qa">
+<div><h3>"Maybe FanGraphs just built a better honest model. Yours is untuned."</h3><p>This is the strongest objection, and I can't rule it out yet; I haven't tuned XGBoost. But a better honest model should be better at reading pitches, which means more stable and no more tied to one-year luck than mine. Stuff+ is the opposite on both. And it lands on my cheating model's numbers to within .005 across five different tests. Tuning is next step 2 precisely to test this.</p></div>
+<div><h3>"Lower stability means Stuff+ isn't memorizing pitchers."</h3><p>It means it isn't memorizing <i>careers</i>. My Cheat 2 model, which trains on all seasons at once, gets <i>more</i> stable (.872). A model refit on each season would memorize that season and get less stable. Stuff+'s low stability plus its luck spikes fit the second kind. Next step 1 builds exactly that model to check.</p></div>
+<div><h3>"Luck spikes could come from something legitimate, like pitch-type tagging changing."</h3><p>Possible. If a pitcher's pitch labels or "relative to his fastball" features shift in a way that happens to line up with his luck, that could produce some of it. But it's hard to see why tagging would line up with balls finding holes or a fluky home-run rate. And this is a statistically clear effect (range +.020 to +.118), not noise.</p></div>
+<div><h3>"Pitching+ doesn't show the luck spikes."</h3><p>True. The case for Pitching+ rests on tests 1, 2, 3 and 5: it matches my cheating model's five-number fingerprint (.005), shows the same-season tell, and follows ERA changes more than my honest model (range above zero). The case for Stuff+ is the stronger one.</p></div>
+<div><h3>"Your own model leaks through the count."</h3><p>Partly, which is why I compare Stuff+ to my pure stuff model (no count) on the tests where it matters. Run values are measured relative to the count, so being in good counts isn't a direct bonus, but how often a pitcher gets ahead is partly that season's results.</p></div>
+<div><h3>"The season-by-season pattern isn't significant."</h3><p>Agreed, and I don't lean on it. The argument stands on tests 1-5, which don't depend on what FanGraphs trained on when.</p></div>
+<div><h3>"Several pitcher-level tests use your re-weighted grades, not the raw ones."</h3><p>Yes, for practical reasons (they were saved per pitcher-season). Re-weighting only changes how my model's own components are combined, using nothing about the pitcher being scored, so it can't create a leak. Rerunning those tests on the raw grades is a quick follow-up.</p></div>
+</div>
+<p class="look"><b>Where that leaves it:</b> the evidence that Stuff+ is not an out-of-sample benchmark is strong. The evidence that its whole .064 edge is leakage depends on the tuning test.</p>
+</div></section>
+
+<style>
+.steps{display:grid;gap:16px;margin-top:14px}
+.steps div{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px}
+.steps h3{margin:0 0 .4em}
+.steps p,.steps li{font-size:15.5px}
+.steps ul{margin:.4em 0 0;padding-left:1.2em}
+</style>
+<section class="band zone" id="next"><div class="in">
+<h2>Next steps</h2>
+<div class="steps">
+<div><h3>1. Cheat 3: refit on each season</h3><p>Train a separate model on each season and grade that same season. This is how a leaderboard that's refit every year would work.</p>
+<ul><li><b>If it matches Stuff+</b> (luck bump around +.06, stability around .80, this-season r around .44, next-season around .38), the case for Stuff+ becomes close to airtight.</li><li><b>If it doesn't,</b> the luck spikes need another explanation, and I'll say so.</li><li>Cost: seven single-season training runs, no folds; cheap compared with an honest run.</li></ul></div>
+<div><h3>2. Tune my honest XGBoost models</h3><p>Search tree depth, learning rate, minimum child weight and sampling rates for each of the five models, scored on held-out pitchers only.</p>
+<ul><li><b>If the honest no-location model gets within .02 of Stuff+'s .383,</b> "FanGraphs is just better" wins and the leak argument shrinks to the luck spikes.</li><li><b>If it stays around .32,</b> the gap really does come from what my honest model isn't allowed to see.</li></ul></div>
+<div><h3>3. Snapshot FanGraphs' leaderboards (long-term, passive)</h3><p>Save today's Stuff+, Pitching+ and PitchingBot grades for 2020-2026, then download them again after FanGraphs' next model update and compare. If grades for seasons that are already over change, they come from a model refit on those seasons. It costs nothing but waiting, so the date of the next update decides when this pays off.</p></div>
+</div>
+</div></section>
+
+<section class="band" id="methods"><div class="in">
+<h2>Methods</h2>
+<p><b>Data.</b> Statcast 2020-2026, every pitch. FanGraphs leaderboard export for Stuff+, Pitching+, botStf, botOvr, ERA-, FIP-, xFIP- and xERA. Pitcher-seasons with 30+ IP; next-season tests need 30+ IP in both seasons, weighted by the smaller of the two. All correlations are innings-weighted and signed so higher means a better grade goes with a lower ERA-.</p>
+<p><b>Model.</b> XGBoost (native categoricals, early stopping on 15% of pitchers), one model each for swing, called strike, whiff, in play and contact quality, combined with count-specific run values; or one model predicting each pitch's change in run expectancy (the run-value target). Grades are 100 + 10 z-scores within season. Honest runs use 20 pitcher folds; Cheat 1 leaves one season out with pitchers mixed; Cheat 2 trains on everything and grades the same data. Full mode: every pitch, no sampling.</p>
+<p><b>Pitcher-level tests.</b> Luck bump: grade z-score in season t minus the average of t−1 and t+1, correlated with xFIP- minus ERA- in season t (569 pitcher-seasons). Change test: change in grade z-score vs. change in ERA- (994 pairs). 90% ranges come from 1,000 resamples of pitcher-seasons.</p>
+<p><b>Sources.</b> <a href="https://library.fangraphs.com/pitching/stuff-location-and-pitching-primer">FanGraphs Stuff+ primer</a> · <a href="https://fantasy.fangraphs.com/referencing-pitch-quality-models-to-more-traditional-stats">RotoGraphs, May 2023 (training seasons)</a> · <a href="https://community.fangraphs.com/shape-v2-0-isolating-pitch-quality-with-relative-physics-and-additive-modeling/">FanGraphs Community, May 2026</a></p>
+</div></section>
+
+<script>
+{
+const luck=[
+ ['Stuff+','FanGraphs','f',.061,.19],['botStf','PitchingBot','b',.038,.14],['My no-location model','Cheat 2','i',.015,.09],['My full model','Cheat 2','i',.025,.07],
+ ['My full model','Honest','h',.015,.08],['Pitching+','FanGraphs','f',-.001,.01],['My no-location model','Honest','h',-.009,.04],['My pure stuff model','Honest','h',-.015,.03],
+ ['botOvr','PitchingBot','b',-.033,-.06],['My no-location model','Cheat 1','l',-.048,-.05]];
+const f3=v=>(v<0?'−':v>0?'+':'')+Math.abs(v).toFixed(3).replace(/^0/,'');
+const f2=v=>(v<0?'−':v>0?'+':'')+Math.abs(v).toFixed(2);
+const col={f:'var(--fgc)',b:'light-dark(#6b4fbb,#9d85f0)',i:'var(--or)',h:'var(--hon)',l:'var(--lk)'};
+const mx=.07;
+document.getElementById('luckbars').innerHTML=luck.map(([n,t,k,v])=>{
+  const w=Math.abs(v)/mx*50, left=v>=0?50:50-w;
+  return `<div class="dr"><span>${n} <span class="c ${k}">${t}</span></span><span class="t"><i style="left:${left}%;width:${w}%;background:${col[k]}"></i></span><em>${f3(v)}</em></div>`}).join('');
+document.querySelector('#t-luck tbody').innerHTML=luck.map(([n,t,k,v,g])=>`<tr class="${k==='f'?'fg':''}"><td class="l">${n}</td><td class="l"><span class="c ${k}">${t}</span></td><td>${f3(v)}</td><td>${f2(g)}</td></tr>`).join('');
+
+document.querySelectorAll('table.sortable').forEach(t=>{
+  [...t.tHead.rows[0].cells].forEach((th,i)=>{
+    th.tabIndex=0;
+    const go=()=>{
+      const dir=th.getAttribute('aria-sort')==='descending'?1:-1;
+      t.querySelectorAll('th').forEach(x=>x.removeAttribute('aria-sort'));
+      th.setAttribute('aria-sort',dir>0?'ascending':'descending');
+      const val=c=>{const s=c.textContent.trim().replace('−','-').replace('×','');const n=parseFloat(s);return isNaN(n)||!/^[-+.\d]/.test(s)?s:n};
+      const rs=[...t.tBodies[0].rows];
+      rs.sort((a,b)=>{const x=val(a.cells[i]),y=val(b.cells[i]);
+        if(typeof x==='number'&&typeof y==='number')return (x-y)*dir;
+        if(typeof x==='number')return -1;if(typeof y==='number')return 1;
+        return String(x).localeCompare(String(y))*dir;});
+      rs.forEach(r=>t.tBodies[0].appendChild(r));
+    };
+    th.addEventListener('click',go);
+    th.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go()}});
+  });
+});
+}
+</script>
+</body>
+</html>

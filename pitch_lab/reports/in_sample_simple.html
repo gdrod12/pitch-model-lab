@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Stuff+ gap facts</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0b1726);--ink:light-dark(#10223a,#e8eef6);--mute:light-dark(#55667d,#9fb0c6);--sky:light-dark(#4fb3e8,#1d5f8a);--zone:light-dark(#eef6fc,#122338);--line:light-dark(#d5e2ee,#24384f);--or:#ff7a1a;--hon:light-dark(#8a97a8,#7d8ca0);--lk:light-dark(#2a6fdb,#5d9bff);--fgc:light-dark(#10223a,#f4f7fb)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif}
+h1,h2{font-family:Outfit,Inter,sans-serif;line-height:1.1;margin:0 0 .5em}
+h1{font-size:clamp(30px,4.4vw,46px);max-width:24ch}h2{font-size:clamp(22px,3vw,30px)}
+p{max-width:68ch;margin:0 0 1em}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px)}
+.in{max-width:1000px;margin:0 auto}
+.hero{background:var(--sky);color:light-dark(#0b1726,#f1f6fb)}
+.zone{background:var(--zone)}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:22px;margin-top:20px}
+.facts b{display:block;font:700 clamp(32px,4vw,44px)/1 Outfit,sans-serif;margin-bottom:6px}
+.facts span{font-size:15px}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;margin:8px 0 6px}
+th,td{padding:9px 10px;text-align:right;border-bottom:1px solid var(--line)}
+th:first-child,td:first-child{text-align:left}
+th{font:600 14px/1.25 Inter,sans-serif;color:var(--mute);cursor:pointer;user-select:none}
+th:hover{color:var(--ink)}th[aria-sort=ascending]::after{content:" ▲";font-size:11px}th[aria-sort=descending]::after{content:" ▼";font-size:11px}
+th:focus-visible{outline:2px solid var(--lk)}
+tr.fg td{font-weight:600;background:light-dark(#ffe9d9,#3a2616)}
+td.gap{font-weight:600}
+.c{display:inline-block;padding:1px 8px;border-radius:99px;font-size:13px;font-weight:600;color:#fff;white-space:nowrap}
+.c.h{background:var(--hon)}.c.l{background:var(--lk)}.c.i{background:var(--or);color:#10223a}.c.f{background:var(--fgc);color:var(--bg)}
+.bars{display:grid;gap:8px;margin:14px 0 4px}
+.bar{display:grid;grid-template-columns:minmax(0,13em) minmax(0,1fr) 4.5em;gap:10px;align-items:center;font-size:15px}
+.bar i{display:block;height:18px;border-radius:3px}
+.bar em{font-style:normal;font-weight:600;text-align:right;font-variant-numeric:tabular-nums}
+.cap{font-size:14px;color:var(--mute)}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:36px}
+@media(max-width:600px){.bar{grid-template-columns:minmax(0,9em) minmax(0,1fr) 4em;font-size:14px}table{font-size:14px}}
+</style>
+</head>
+<body>
+
+<header class="band hero"><div class="in">
+<h1>Our honest model trails FanGraphs. Let it cheat and the gap disappears</h1>
+<p>Same pitch model, same 1,724 pitcher-seasons, three versions. The only change is how much of the pitcher the model was allowed to see.</p>
+<div class="facts">
+<div><b>.064 → .002</b><span>Gap to Stuff+ in predicting next season's ERA-: honest vs. fully cheating (ours ends up .002 ahead).</span></div>
+<div><b>.069 → .006</b><span>Gap to Pitching+ in predicting next season's ERA-: honest vs. fully cheating.</span></div>
+<div><b>91-103%</b><span>Share of the gap that closes once the model trains on the pitchers it grades.</span></div>
+</div>
+</div></header>
+
+<section class="band"><div class="in">
+<h2>The three versions</h2>
+<p><span class="c h">Honest</span> never saw a pitch from the pitcher it grades (20 pitcher folds).<br>
+<span class="c l">Cheat 1</span> saw the pitcher's other seasons, but not the one it grades (leave one season out).<br>
+<span class="c i">Cheat 2</span> saw everything, including the season it grades (train on all, grade the same data).</p>
+<p class="cap">Numbers are correlations (r) with ERA-, flipped so higher = better. Gaps under about .02 are noise; .05+ is big.</p>
+</div></section>
+
+<section class="band zone"><div class="in">
+<h2>Step 1: honest, ours vs. theirs</h2>
+<div class="scroll"><table class="sortable"><thead><tr><th>Comparison</th><th>FanGraphs</th><th>Ours, honest</th><th>Gap</th></tr></thead><tbody>
+<tr><td>Stuff+ vs. our no-location model, next season's ERA-</td><td>.383</td><td>.319</td><td class="gap">.064</td></tr>
+<tr><td>Stuff+ vs. our no-location model, this season's ERA-</td><td>.424</td><td>.328</td><td class="gap">.096</td></tr>
+<tr><td>Pitching+ vs. our full model, next season's ERA-</td><td>.354</td><td>.285</td><td class="gap">.069</td></tr>
+<tr><td>Pitching+ vs. our full model, this season's ERA-</td><td>.456</td><td>.378</td><td class="gap">.078</td></tr>
+</tbody></table></div>
+<p class="cap">Click a column header to sort.</p>
+</div></section>
+
+<section class="band"><div class="in">
+<h2>Step 2: add cheating, watch the gap close</h2>
+<div class="two">
+<div>
+<h3>Stuff+ vs. our no-location model</h3>
+<div class="scroll"><table class="sortable"><thead><tr><th>Version</th><th>This season's ERA-</th><th>Next season's ERA-</th><th>Gap, next season</th></tr></thead><tbody>
+<tr><td><span class="c h">Honest</span></td><td>.328</td><td>.319</td><td class="gap">.064</td></tr>
+<tr><td><span class="c l">Cheat 1</span></td><td>.364</td><td>.373</td><td class="gap">.010</td></tr>
+<tr><td><span class="c i">Cheat 2</span></td><td>.396</td><td>.385</td><td class="gap">−.002</td></tr>
+<tr class="fg"><td><span class="c f">Stuff+</span></td><td>.424</td><td>.383</td><td>–</td></tr>
+</tbody></table></div>
+<div class="bars" aria-label="Gap to Stuff+ in next season's ERA-">
+<div class="bar"><span>Honest gap</span><i style="width:100%;background:var(--hon)"></i><em>.064</em></div>
+<div class="bar"><span>Cheat 1 gap</span><i style="width:16%;background:var(--lk)"></i><em>.010</em></div>
+<div class="bar"><span>Cheat 2 gap</span><i style="width:1%;background:var(--or)"></i><em>−.002</em></div>
+</div>
+<p class="cap">Cheat 1 closes 84% of the gap. Cheat 2 closes all of it.</p>
+</div>
+<div>
+<h3>Pitching+ vs. our full model</h3>
+<div class="scroll"><table class="sortable"><thead><tr><th>Version</th><th>This season's ERA-</th><th>Next season's ERA-</th><th>Gap, next season</th></tr></thead><tbody>
+<tr><td><span class="c h">Honest</span></td><td>.378</td><td>.285</td><td class="gap">.069</td></tr>
+<tr><td><span class="c l">Cheat 1</span></td><td>.409</td><td>.331</td><td class="gap">.023</td></tr>
+<tr><td><span class="c i">Cheat 2</span></td><td>.442</td><td>.348</td><td class="gap">.006</td></tr>
+<tr class="fg"><td><span class="c f">Pitching+</span></td><td>.456</td><td>.354</td><td>–</td></tr>
+</tbody></table></div>
+<div class="bars" aria-label="Gap to Pitching+ in next season's ERA-">
+<div class="bar"><span>Honest gap</span><i style="width:100%;background:var(--hon)"></i><em>.069</em></div>
+<div class="bar"><span>Cheat 1 gap</span><i style="width:33%;background:var(--lk)"></i><em>.023</em></div>
+<div class="bar"><span>Cheat 2 gap</span><i style="width:9%;background:var(--or)"></i><em>.006</em></div>
+</div>
+<p class="cap">Cheat 1 closes 67% of the gap. Cheat 2 closes 91%.</p>
+</div>
+</div>
+</div></section>
+
+<section class="band zone"><div class="in">
+<h2>The this-season gap closes too, but only with Cheat 2</h2>
+<div class="scroll"><table class="sortable"><thead><tr><th>Comparison</th><th>Honest gap</th><th>Cheat 1 gap</th><th>Cheat 2 gap</th></tr></thead><tbody>
+<tr><td>Stuff+, this season's ERA-</td><td>.096</td><td>.060</td><td class="gap">.028</td></tr>
+<tr><td>Pitching+, this season's ERA-</td><td>.078</td><td>.047</td><td class="gap">.014</td></tr>
+</tbody></table></div>
+<p>Cheat 1 never sees the season it grades, so it stays well behind on that season. Only Cheat 2, which trains on the graded season, gets close. That's the pattern you'd expect if FanGraphs grades the same seasons it trains on.</p>
+</div></section>
+
+<section class="band"><div class="in">
+<p class="cap">All numbers: 1,724 pitcher-seasons with 30+ IP in back-to-back seasons, 2020-2026, innings-weighted. Our models are the multi-step XGBoost model in full mode (every pitch), as it comes out, with no re-weighting. No-location matches Stuff+ (no pitch location); full matches Pitching+. Gap = FanGraphs minus ours.</p>
+</div></section>
+
+<script>
+{
+document.querySelectorAll('table.sortable').forEach(t=>{
+  [...t.tHead.rows[0].cells].forEach((th,i)=>{
+    th.tabIndex=0;
+    const go=()=>{
+      const dir=th.getAttribute('aria-sort')==='descending'?1:-1;
+      t.querySelectorAll('th').forEach(x=>x.removeAttribute('aria-sort'));
+      th.setAttribute('aria-sort',dir>0?'ascending':'descending');
+      const val=c=>{const s=c.textContent.trim().replace('−','-');const n=parseFloat(s);return isNaN(n)?s:n};
+      const rs=[...t.tBodies[0].rows];
+      rs.sort((a,b)=>{const x=val(a.cells[i]),y=val(b.cells[i]);
+        if(typeof x==='number'&&typeof y==='number')return (x-y)*dir;
+        if(typeof x==='number')return -1;if(typeof y==='number')return 1;
+        return String(x).localeCompare(String(y))*dir;});
+      rs.forEach(r=>t.tBodies[0].appendChild(r));
+    };
+    th.addEventListener('click',go);
+    th.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go()}});
+  });
+});
+}
+</script>
+</body>
+</html>

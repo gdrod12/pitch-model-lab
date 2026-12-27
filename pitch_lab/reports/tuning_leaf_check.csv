@@ -1,0 +1,6 @@
+run,component,fold,rule,leaves_checked,share_of_leaves_failing,share_of_pitches_in_failing_leaves,median_top_pitcher_share
+all_seasons_20_folds_blind__full__c3c524d2,swing,1,at least 2 pitchers with 20+ pitches each,23805,0.01079605124973745,5.240909090909091e-5,0.08759124087591241
+all_seasons_20_folds_blind__full__c3c524d2,called_strike,1,at least 2 pitchers with 20+ pitches each,24975,0.00892892892892893,8.429769392033543e-5,0.07371941024471804
+all_seasons_20_folds_blind__full__c3c524d2,whiff,1,at least 2 pitchers with 20+ pitches each,27171,0.0038644142652092305,3.683520599250936e-5,0.08946044171093095
+all_seasons_20_folds_blind__full__c3c524d2,in_play,1,at least 2 pitchers with 20+ pitches each,16768,0.015267175572519083,1.7549848942598187e-4,0.07494252087399839
+all_seasons_20_folds_blind__full__c3c524d2,xwoba,1,at least 2 pitchers with 20+ pitches each,9794,0.2955891362058403,0.003373772893772894,0.07720934418965326

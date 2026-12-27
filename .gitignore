@@ -1,0 +1,34 @@
+# ---- R / RStudio / macOS --------------------------------------------------
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+.DS_Store
+
+# ---- Data: Statcast is MLB's, and far too big for GitHub -------------------
+pitch_lab/data/*.rds
+data_download/statcast_days/
+data_download/*.rds
+
+# ---- FanGraphs / PitchingBot: their data, kept on this computer only --------
+pitch_lab/extra_data/fangraphs_data.csv
+# the leaderboard page embeds every pitcher's FanGraphs and PitchingBot grades
+pitch_lab/reports/pitcher_leaderboard.html
+
+# ---- Training runs: keep the logs, not the 21 GB of models and predictions --
+# Kept for every run: config.rds (the recipe), info.rds (timings, sizes),
+# importance.rds, run_values.rds, tuning.rds, breakdown_*.rds and tests/
+pitch_lab/runs/*/*
+!pitch_lab/runs/*/config.rds
+!pitch_lab/runs/*/info.rds
+!pitch_lab/runs/*/importance.rds
+!pitch_lab/runs/*/run_values.rds
+!pitch_lab/runs/*/tuning.rds
+!pitch_lab/runs/*/breakdown_*.rds
+!pitch_lab/runs/*/tests/
+
+# ---- Caches ---------------------------------------------------------------
+xgboost_textbook/xgb_textbook_cache/
+xgboost_textbook/xgb_textbook_cache_explore/
+*_cache/
+*_files/

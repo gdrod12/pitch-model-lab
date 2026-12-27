@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Stuff+ in-sample case</title>
+<meta name="claude:search" content="A plain-language data essay arguing that FanGraphs' Stuff+ and Pitching+ behave like pitch-quality models graded on the same pitches they were trained on. Each section states the question, what to look at in its sortable table, and the answer, comparing honest, leaky and in-sample versions of a homemade XGBoost pitch model. Also called a leakage analysis or pitch model audit.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0b1726);--ink:light-dark(#10223a,#e8eef6);--mute:light-dark(#55667d,#9fb0c6);--sky:light-dark(#4fb3e8,#1d5f8a);--zone:light-dark(#eef6fc,#122338);--line:light-dark(#d5e2ee,#24384f);--or:#ff7a1a;--hon:light-dark(#8a97a8,#7d8ca0);--lk:light-dark(#2a6fdb,#5d9bff);--fg:light-dark(#10223a,#f4f7fb);--card:light-dark(#fff,#0f1e31)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:Outfit,Inter,sans-serif;line-height:1.1;margin:0 0 .5em}
+h2{font-size:clamp(26px,3.4vw,36px);max-width:30ch}h3{font-size:17px;margin:0 0 .4em}
+p{max-width:70ch;margin:0 0 1em}
+.band{padding-block:clamp(28px,4vw,60px);padding-inline:max(5vw,16px)}
+.in{max-width:1240px;margin:0 auto}
+.scroll{overflow-x:auto}
+a{color:var(--lk)}
+.c{display:inline-block;padding:1px 8px;border-radius:99px;font-size:13px;font-weight:600;white-space:nowrap;color:#fff}
+.c.honest{background:var(--hon)}.c.LEAKY{background:var(--lk)}.c.IN-SAMPLE{background:var(--or);color:#10223a}.c.fg{background:var(--fg);color:var(--bg)}.c.bench{background:var(--zone);color:var(--mute)}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:9em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:8.5em;margin-inline-start:-9em;white-space:normal;color:var(--mute)}.stack td:empty{display:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent.replace(' ← look here','')||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+
+<style>
+.hero{background:var(--sky);color:light-dark(#0b1726,#f1f6fb)}
+.hero h1{font-size:clamp(32px,4.6vw,52px);max-width:22ch}
+.hero p{font-size:17px}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:24px;margin-top:28px}
+.fig b{display:block;font:700 clamp(36px,4.4vw,50px)/1 Outfit,sans-serif;margin-bottom:6px}
+.fig span{font-size:15px}
+</style>
+<header class="band hero"><div class="in">
+<h1>FanGraphs' Stuff+ and Pitching+ look like models that cheat by grading the pitches they learned from</h1>
+<p>We built our own pitch model three ways: honest, partly cheating, and fully cheating. Then we compared all three with FanGraphs. On every test, FanGraphs lines up with our fully cheating version, not our honest one.</p>
+<div class="figs">
+<div class="fig"><b>9× closer</b><span>Pitching+ is nine times closer to our cheating model than to our best honest one (average gap .005 vs .046 across five tests).</span></div>
+<div class="fig"><b>8× closer</b><span>Stuff+ is eight times closer to our cheating model than to our best honest one (.005 vs .042).</span></div>
+<div class="fig"><b>.383 vs .318</b><span>How well Stuff+ predicts next season's ERA-. Our cheating model also gets .383; our best honest one gets .318.</span></div>
+</div>
+</div></header>
+
+<style>
+.guide{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:14px;margin:18px 0 22px}
+.guide div{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.guide div.ans{background:light-dark(#fff3ea,#2a1e14);border-color:var(--or)}
+.guide p,.guide li{font-size:15.5px;margin:0 0 .4em}
+.guide ol{margin:0;padding-left:1.2em}
+.guide h3{font-size:14px;color:var(--mute);font-family:Inter,sans-serif;font-weight:600}
+.key{display:flex;flex-wrap:wrap;gap:10px 18px;margin:0 0 10px;font-size:14px;color:var(--mute)}
+.key i{display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:6px;vertical-align:-1px}
+#hero-chart{width:100%;display:block}
+.cap{font-size:14px;color:var(--mute);margin-top:8px}
+nav.scroll{display:flex;gap:6px 18px;white-space:nowrap;padding:12px max(5vw,16px);border-block:1px solid var(--line);font-size:15px}
+nav a{flex:none;text-decoration:none;color:var(--ink);font-weight:500}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+th,td{padding:8px 10px;text-align:right;border-bottom:1px solid var(--line);vertical-align:middle}
+th:first-child,td:first-child,th.l,td.l{text-align:left}
+th{font:600 14px/1.25 Inter,sans-serif;color:var(--mute);cursor:pointer;user-select:none;white-space:normal}
+th:hover{color:var(--ink)}th[aria-sort=ascending]::after{content:" ▲";font-size:11px}th[aria-sort=descending]::after{content:" ▼";font-size:11px}
+th.key{color:var(--ink);box-shadow:inset 0 -3px var(--or)}
+th.key small{display:block;color:var(--or);font-weight:600}
+td.k{background:light-dark(#fff7f0,#1f1a17)}
+th:focus-visible,button:focus-visible{outline:2px solid var(--lk);outline-offset:2px}
+td.n{position:relative;white-space:nowrap}
+td.n s{position:absolute;left:10px;bottom:5px;max-width:calc(100% - 20px);height:4px;background:var(--sky);border-radius:2px;text-decoration:none}
+td.n em{position:relative;font-style:normal}
+@media(max-width:600px){td.n s{display:none}}
+tr.fg td{font-weight:600;background:light-dark(#ffe9d9,#3a2616)}
+tr.top td:first-child::after{content:"closest";margin-left:8px;font-size:12px;font-weight:600;color:#10223a;background:var(--or);padding:1px 6px;border-radius:4px}
+.name{font-weight:500}.sub{display:block;font-size:13px;color:var(--mute)}
+.tabs{display:flex;flex-wrap:wrap;gap:8px;margin:6px 0 12px}
+.tabs button{font:600 15px Inter,sans-serif;min-height:44px;padding:0 16px;border-radius:99px;border:1px solid var(--line);background:var(--bg);color:var(--ink);cursor:pointer}
+.tabs button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.hint{font-size:14px;color:var(--mute);margin:0 0 6px}
+.zone{background:var(--zone)}
+</style>
+<section class="band" id="picture"><div class="in">
+<h2>The whole argument in one chart</h2>
+<div class="guide">
+<div><h3>The question</h3><p>When we let our model cheat more and more, does it start to look like FanGraphs?</p></div>
+<div><h3>What to look at</h3><ol><li>Each row is one test. Further right is better.</li><li>Follow the dots left to right: grey (honest), then blue (partly cheating), then orange (fully cheating).</li><li>Check where the black diamond (FanGraphs) sits.</li></ol></div>
+<div class="ans"><h3>The answer</h3><p>Yes. Every bit of cheating moves our model right, and the orange dot lands on the FanGraphs diamond in almost every row. The grey honest dot is well to the left.</p></div>
+</div>
+<div class="key"><span><i style="background:var(--hon)"></i>Ours, honest</span><span><i style="background:var(--lk)"></i>Ours, LEAKY (partly cheating)</span><span><i style="background:var(--or)"></i>Ours, IN-SAMPLE (fully cheating)</span><span><i style="background:var(--fg);border-radius:2px;transform:rotate(45deg)"></i>FanGraphs</span></div>
+<svg id="hero-chart" role="img" aria-label="Dot chart comparing our honest, leaky and in-sample models with Stuff+ and Pitching+ on three correlations"></svg>
+<h3 style="margin-top:22px">The chart's numbers</h3>
+<p class="hint">Click any column to sort. The last column is the average distance from FanGraphs over the three tests: smaller means more alike.</p>
+<div class="scroll"><table class="stack sortable" id="t-hero"><thead><tr><th class="l">Compared with</th><th class="l">Our model</th><th>This season's ERA-</th><th>Career ERA-</th><th>Next season's ERA-</th><th class="key">Gap from FanGraphs<small>← look here</small></th></tr></thead><tbody></tbody></table></div>
+<p class="cap">Correlations (r) with ERA-, on the same 1,724 pitcher-seasons for every number. Our multi-step model as it comes out, no re-weighting.</p>
+</div></section>
+
+<nav class="scroll" aria-label="Sections"><a href="#words">Words used</a><a href="#setup">The experiment</a><a href="#ceiling">1. Honest ceiling</a><a href="#fingerprint">2. Fingerprint</a><a href="#same-season">3. Same-season tell</a><a href="#independence">4. Luck test</a><a href="#seasons">5. Season by season</a><a href="#record">6. Public record</a><a href="#against">What cuts against it</a><a href="#methods">Methods</a></nav>
+
+<style>
+.words{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:4px 40px;margin:0}
+.words dt{font-weight:600;margin-top:12px}
+.words dd{margin:2px 0 0;font-size:15.5px;max-width:60ch}
+</style>
+<section class="band zone" id="words"><div class="in">
+<h2>Words used on this page</h2>
+<dl class="words">
+<dt><span class="c honest">honest</span> model</dt><dd>Has never seen a single pitch from the pitcher it's grading. The only fair way to measure stuff.</dd>
+<dt><span class="c LEAKY">LEAKY</span> model (partly cheating)</dt><dd>Saw the pitcher's <i>other</i> seasons, future ones included, but not the season it's grading.</dd>
+<dt><span class="c IN-SAMPLE">IN-SAMPLE</span> model (fully cheating)</dt><dd>Trained on everything, then graded the same pitches. Saw the pitcher, including the season it's grading.</dd>
+<dt>ERA-</dt><dd>ERA compared with league average: 100 is average, 80 is 20% better. Lower is better.</dd>
+<dt>r (correlation)</dt><dd>How closely a grade lines up with a stat, from 0 (not at all) to 1 (perfectly). Every r on this page is flipped so higher means "better grade, lower ERA-".</dd>
+<dt>How big is a difference?</dt><dd>Gaps under about .02 are noise. A gap of .05 or more is big. Going from .318 to .383 is the difference between a decent model and the best one out there.</dd>
+<dt>This season / next season</dt><dd>"This season" checks the grade against the same season's ERA- (describing what happened). "Next season" checks it against the following season (predicting). Next season is the fair test, because nothing about next season can be memorized.</dd>
+<dt>Career ERA-</dt><dd>The pitcher's ERA- over his other seasons, leaving out both the graded season and next season.</dd>
+<dt>R²</dt><dd>Share of next-season ERA- a grade explains, scored on pitchers the fit never saw. ERA- is noisy, so .14 is very good here.</dd>
+<dt>Re-weighted</dt><dd>Instead of adding up our model's parts (whiffs, called strikes, contact quality...) equally, a simple regression decides how much each part counts.</dd>
+<dt>Multi-step vs run value</dt><dd>Multi-step: five models (swing, called strike, whiff, in play, contact quality) combined. Run value: one model that predicts each pitch's run value directly.</dd>
+<dt>No-location / full / pure stuff</dt><dd>No-location matches Stuff+ (no pitch location). Full matches Pitching+ (location included). Pure stuff also drops the count and batter side.</dd>
+</dl>
+</div></section>
+
+<style>
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:28px;margin-top:20px}
+.step h3{margin-top:0;font-size:19px}
+.step p{font-size:15.5px}
+</style>
+<section class="band" id="setup"><div class="in">
+<h2>The experiment: one model, three amounts of cheating</h2>
+<p>Same XGBoost pitch model, same 2020-2026 Statcast data, every pitch. The only thing that changes is what the model was allowed to see when it graded a pitcher. Each version is built with both targets (multi-step and run value) and both feature sets (no-location for Stuff+, full for Pitching+).</p>
+<div class="steps">
+<div class="step"><h3><span class="c honest">honest</span></h3><p>Pitchers are split into 20 groups. Each pitcher is graded by models trained on the other 19 groups, so the model has never seen him.</p></div>
+<div class="step"><h3><span class="c LEAKY">LEAKY</span></h3><p>Leave one season out. A 2023 grade comes from a model trained on 2020-22 and 2024-26, so it knows the pitcher from his other seasons, but not 2023.</p></div>
+<div class="step"><h3><span class="c IN-SAMPLE">IN-SAMPLE</span></h3><p>Train on everything, then grade the same data. The simplest way to make a public leaderboard: fit once, publish the predictions, no hold-out.</p></div>
+</div>
+</div></section>
+
+<section class="band zone" id="ceiling"><div class="in">
+<h2>1. No honest version of our model gets close to FanGraphs. Every cheating one does</h2>
+<div class="guide">
+<div><h3>The question</h3><p>Can an honest model predict next season as well as Stuff+ and Pitching+?</p></div>
+<div><h3>What to look at</h3><ol><li>The table starts sorted by <b>Gap from FanGraphs</b>, so FanGraphs is the top row and the closest models are right under it.</li><li>Look at the <b>What it saw</b> chips on the rows near the top.</li><li>Scroll to the first grey <b>honest</b> chip and check its gap.</li></ol></div>
+<div class="ans"><h3>The answer</h3><p>Every model within .01 of FanGraphs is blue or orange: it saw the pitcher. The best honest model is .065 behind Stuff+ and .059 behind Pitching+. That's true of everything we tried: pure stuff, run value, extra break features, separate models per pitch type.</p></div>
+</div>
+<div class="tabs" data-for="t-ceiling"><button aria-pressed="true" data-g="stuff">Stuff only (vs Stuff+)</button><button aria-pressed="false" data-g="loc">Stuff + location (vs Pitching+)</button></div>
+<p class="hint">Click any column header to sort; click again to flip.</p>
+<div class="scroll"><table class="stack sortable" id="t-ceiling"><thead><tr><th class="l">Grade</th><th class="l">What it saw</th><th class="l">Target</th><th class="l">Mode</th><th>Holds up year to year</th><th>This season's ERA-</th><th>Next season's ERA-</th><th class="key">Gap from FanGraphs, next season<small>← look here</small></th></tr></thead><tbody></tbody></table></div>
+<p class="cap">Correlations (r). This season: all 2,989 pitcher-seasons with 30+ IP. Next season: the 1,724 with 30+ IP in back-to-back seasons. Quick mode caps training at 300k pitches per model, so quick rows run a bit lower. Mix-adjusted versions are left out; they track the plain ones within about .01.</p>
+</div></section>
+
+<section class="band" id="fingerprint"><div class="in">
+<h2>2. Compare five numbers at once and FanGraphs matches our cheating model on all of them</h2>
+<div class="guide">
+<div><h3>The question</h3><p>One matching number could be luck. If we line up five different tests, which of our versions looks most like FanGraphs?</p></div>
+<div><h3>What to look at</h3><ol><li>The last column is the average distance from FanGraphs across all five numbers. The table starts sorted by it.</li><li>Check the chip on the row marked <b>closest</b>.</li><li>Then find the first grey <b>honest</b> row and compare its gap.</li></ol></div>
+<div class="ans"><h3>The answer</h3><p>The closest model is IN-SAMPLE in both tabs (.005 from FanGraphs). Our best honest model is eight to nine times farther away (.042 and .046). For Stuff+ alone, one LEAKY version is also close (.007), and test 3 below tells those two apart.</p></div>
+</div>
+<div class="tabs" data-for="t-print"><button aria-pressed="true" data-g="stuff">Stuff only (vs Stuff+)</button><button aria-pressed="false" data-g="loc">Stuff + location (vs Pitching+)</button></div>
+<p class="hint">Click any column header to sort; click again to flip.</p>
+<div class="scroll"><table class="stack sortable" id="t-print"><thead><tr><th class="l">Grade</th><th class="l">What it saw</th><th class="l">Version</th><th>This season's ERA-</th><th>Career ERA-</th><th>Next season's ERA-</th><th>Next-season R²</th><th>Adds beyond career ERA-</th><th class="key">Average gap from FanGraphs<small>← look here</small></th></tr></thead><tbody></tbody></table></div>
+<p class="cap">1,724 pitcher-seasons in each tab, all on the same pitchers. First three columns are correlations (r); the next two are R². Average gap = mean of the five absolute differences from FanGraphs.</p>
+</div></section>
+
+<section class="band zone" id="same-season"><div class="in">
+<h2>3. Only a model that saw the season it's grading matches FanGraphs on that season</h2>
+<div class="guide">
+<div><h3>The question</h3><p>Partly cheating (blue) and fully cheating (orange) differ in one way: orange also saw the season it's grading. Which one does FanGraphs behave like?</p></div>
+<div><h3>What to look at</h3><ol><li>First the <b>Next season</b> column: blue, orange and FanGraphs are all about equal there.</li><li>Then the highlighted <b>This season's ERA-</b> column. The table starts sorted by its gap from FanGraphs.</li><li>See which color sits right under FanGraphs and which falls behind.</li></ol></div>
+<div class="ans"><h3>The answer</h3><p>On next season they tie. On this season orange stays closest to FanGraphs (within .015 of Pitching+, .03 to .05 below Stuff+), while blue falls .05 to .10 behind. Training on a season soaks up some of that season's random noise, which makes a grade "describe" that season unusually well. FanGraphs shows exactly that boost.</p></div>
+</div>
+<div class="tabs" data-for="t-now"><button aria-pressed="true" data-g="stuff">Stuff only (vs Stuff+)</button><button aria-pressed="false" data-g="loc">Stuff + location (vs Pitching+)</button></div>
+<p class="hint">Click any column header to sort; click again to flip.</p>
+<div class="scroll"><table class="stack sortable" id="t-now"><thead><tr><th class="l">Grade</th><th class="l">What it saw</th><th class="l">Target</th><th class="key">This season's ERA-<small>← look here</small></th><th>This season's FIP-</th><th>This season's xERA-</th><th>This season's xFIP-</th><th>Next season's ERA-</th><th>Gap from FanGraphs, this season's ERA-</th></tr></thead><tbody></tbody></table></div>
+<p class="cap">Correlations (r). This-season columns: 2,989 pitcher-seasons. Next-season column: 1,724 pairs. Full-mode runs only.</p>
+</div></section>
+
+<section class="band" id="independence"><div class="in">
+<h2>4. Stuff+ picks up luck it shouldn't be able to see</h2>
+<div class="guide">
+<div><h3>The question</h3><p>Some of a pitcher's ERA in a season is luck: sequencing, defense, balls finding holes. Pitch traits can't predict that, so an honest grade should score about 0 on <b>Tracks luck</b>. A model that saw this season's results can pick a little up. Does Stuff+?</p></div>
+<div><h3>What to look at</h3><ol><li>The table starts sorted by <b>Tracks luck</b>, highest first.</li><li>Find Stuff+ and check the chips of the rows around it.</li><li>Compare with the grey honest no-location rows at the bottom.</li></ol></div>
+<div class="ans"><h3>The answer</h3><p>Stuff+ (.031) sits with our IN-SAMPLE models (.030 and .037). Our honest no-location models are slightly negative. The pure stuff models run a little high even when honest, so this test is supporting evidence, not proof. For Pitching+ it doesn't separate our versions, so it says nothing either way.</p></div>
+</div>
+<div class="tabs" data-for="t-ind"><button aria-pressed="true" data-g="stuff">Stuff only (vs Stuff+)</button><button aria-pressed="false" data-g="loc">Stuff + location (vs Pitching+)</button></div>
+<p class="hint">Click any column header to sort; click again to flip.</p>
+<div class="scroll"><table class="stack sortable" id="t-ind"><thead><tr><th class="l">Grade</th><th class="l">What it saw</th><th class="l">Target</th><th class="key">Tracks luck<small>← look here</small></th><th>Next-season R²</th><th>Adds on top of xFIP-</th></tr></thead><tbody></tbody></table></div>
+<p class="cap">Tracks luck = correlation with FIP- minus ERA-, after taking out FIP-. 1,724 pitcher-season pairs. "Adds on top of xFIP-" = extra next-season R² over this season's xFIP-: Stuff+ (.059) sits with our cheating models (.058 to .066), above our honest ones (.029 and .039).</p>
+</div></section>
+
+<section class="band zone" id="seasons"><div class="in">
+<h2>5. Stuff+'s edge is biggest in 2021 and 2022, the seasons it was reportedly trained on</h2>
+<div class="guide">
+<div><h3>The question</h3><p>In 2023 FanGraphs' models were reported to be trained on 2021 and 2022. If grades for those seasons come from that model, FanGraphs should look extra good in exactly those seasons. Does it?</p></div>
+<div><h3>What to look at</h3><ol><li><b>Stuff+ edge</b> = Stuff+ minus our honest model in that season. The table starts sorted by it.</li><li>The shaded rows are 2021 and 2022.</li><li>Check whether the shaded rows sit near the top.</li></ol></div>
+<div class="ans"><h3>The answer</h3><p>Mostly. 2021 (+.075) and 2022 (+.060) are near the top, with 2023-24 down at about +.015. But 2025 also gets +.075, and with about 320 pitchers a season the difference isn't statistically clear (2021-22 minus 2023-25: +.032, 90% range −.013 to +.076). Weakest piece of the case.</p></div>
+</div>
+<p class="hint">Click any column header to sort; click again to flip. Pitching+ edge shows the same order: +.122 and +.089 in 2021-22, then +.080, +.074 and +.069.</p>
+<div class="scroll"><table class="stack sortable" id="t-seasons"><thead><tr><th class="l">Season</th><th>Pitchers</th><th>Stuff+</th><th>Ours, honest no-location</th><th class="key">Stuff+ edge<small>← look here</small></th><th>Pitching+</th><th>Ours, honest full</th><th>Pitching+ edge</th><th>xFIP- (for reference)</th></tr></thead><tbody></tbody></table></div>
+<p class="cap">Correlation (r) with this season's ERA-, pitchers with 30+ IP this season and next (2026 has no next season yet). Our grades here are the re-weighted versions. 90% range from 1,000 resamples of pitchers.</p>
+</div></section>
+
+<style>
+.src{display:grid;gap:14px;margin-top:10px}
+.src div{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.src p{margin:0}
+</style>
+<section class="band" id="record"><div class="in">
+<h2>6. Nothing FanGraphs has published rules this out</h2>
+<div class="guide"><div class="ans"><h3>In one line</h3><p>The only public statement about training seasons says they overlap the graded seasons, and FanGraphs' own docs never say grades are made out of sample.</p></div></div>
+<div class="src">
+<div><p><b>Training seasons overlap graded seasons.</b> Jeff Zimmerman wrote on RotoGraphs in May 2023 that the pitch-model metrics were trained on only 2021 and 2022 data, and expected them to line up with those seasons' results almost perfectly for that reason. FanGraphs publishes grades for those same seasons. <a href="https://fantasy.fangraphs.com/referencing-pitch-quality-models-to-more-traditional-stats">RotoGraphs, May 2023</a></p></div>
+<div><p><b>Nobody outside knows what the current model trained on.</b> A May 2026 FanGraphs Community piece that held out 2025 for its own model noted it's unknown whether Stuff+ used 2025 in training. <a href="https://community.fangraphs.com/shape-v2-0-isolating-pitch-quality-with-relative-physics-and-additive-modeling/">FanGraphs Community, May 2026</a></p></div>
+<div><p><b>The docs don't describe a hold-out.</b> The FanGraphs primer explains the features and the run-value target, but says nothing about training seasons, cross-validation, or whether past grades are out of sample. Its validation compares in-season Pitching+ with the same season's ERA, the number in-sample fitting inflates most. <a href="https://library.fangraphs.com/pitching/stuff-location-and-pitching-primer">FanGraphs Library primer</a></p></div>
+<div><p><b>The model has changed.</b> Independent modelers describe the newer Stuff+ as an outcome-classification model, so leaderboard grades may come from different model versions for different seasons. <a href="https://adamsalorio.substack.com/p/introducing-astuff-v2">aStuff+ v2 write-up</a></p></div>
+</div>
+</div></section>
+
+<style>
+.against li{margin-bottom:12px;max-width:75ch}
+</style>
+<section class="band zone" id="against"><div class="in">
+<h2>What cuts against it, and the test that would settle it</h2>
+<div class="guide"><div class="ans"><h3>In one line</h3><p>"FanGraphs just built a better honest model" can't be fully ruled out, and Stuff+'s low year-to-year stability doesn't fit our cheating model perfectly.</p></div></div>
+<ul class="against">
+<li><b>A better honest model would also beat ours everywhere.</b> Our XGBoost isn't tuned. What a better model shouldn't do is land on our cheating model's numbers this precisely, including the boosted this-season number in test 3. But "it's just better" can't be ruled out from these numbers alone.</li>
+<li><b>Stuff+ is the least stable grade we have.</b> Year to year it's .802, below every version of ours (.838 to .889), including our cheating model (.872). A model fit once on all seasons memorizes careers and gets <i>more</i> stable. Low stability fits a model refit on each season's data better, or just noisier grades.</li>
+<li><b>Pitching+ doesn't show the luck signature</b> (test 4). The case for Pitching+ rests on tests 1-3.</li>
+<li><b>The career-length test found nothing</b> for Stuff+ or Pitching+, but it didn't clearly catch our own leaky models either, so it can't tell.</li>
+<li><b>The season-by-season pattern (test 5) isn't significant,</b> and 2025 doesn't fit it.</li>
+<li><b>PitchingBot is a separate question.</b> botStf's edge does grow with career length, which is a leak sign, but its numbers sit between our honest and leaky versions.</li>
+</ul>
+<p><b>The test that would settle it:</b> save the Stuff+ and Pitching+ leaderboards for a finished season now, and download them again after FanGraphs' next model update. If old seasons' grades change when the model is retrained, they come from a model fit on those seasons.</p>
+</div></section>
+
+<section class="band" id="methods"><div class="in">
+<h2>Methods</h2>
+<p>Data: Statcast 2020-2026, every pitch (full mode). FanGraphs leaderboard export for Stuff+, Pitching+, botStf, botOvr, ERA-, FIP-, xFIP- and xERA. Pitcher-seasons with 30+ IP; next-season tests need 30+ IP in both seasons and are weighted by the smaller of the two. Correlations are innings-weighted.</p>
+<p>Models: XGBoost with native categoricals and early stopping on 15% of pitchers. Grades are 100 + 10 z-scores within season. Honest runs use 20 pitcher folds; LEAKY runs leave one season out with pitchers not separated; IN-SAMPLE runs train on every pitch and grade the same pitches. R² is cross-validated by pitcher.</p>
+<p>All numbers come from the lab's comparison report and its saved outputs; the season-by-season table was computed from the FanGraphs export and the report's saved predictive grades.</p>
+</div></section>
+
+<script>
+{
+const D={"stuff_score": [["Stuff+", "", "FanGraphs", 0.79, 0.802, 0.439, 0.383], ["No-location model, IN-SAMPLE (trained on everyone)", "full: current", "Ours", 0.87, 0.872, 0.41, 0.383], ["No-location model, IN-SAMPLE (trained on everyone), mix-adjusted", "full: current", "Ours", null, 0.873, 0.403, 0.382], ["No-location model, run-value target, LEAKY (season folds)", "full: current", "Ours", 0.811, 0.838, 0.34, 0.376], ["No-location model, LEAKY (season folds), mix-adjusted", "full: current", "Ours", null, 0.849, 0.362, 0.374], ["No-location model, run-value target, LEAKY (season folds), mix-adjusted", "full: current", "Ours", null, 0.838, 0.333, 0.372], ["No-location model, LEAKY (season folds)", "full: current", "Ours", 0.828, 0.849, 0.368, 0.372], ["No-location model, run-value target, IN-SAMPLE (trained on everyone)", "full: current", "Ours", 0.883, 0.889, 0.391, 0.367], ["No-location model, run-value target, IN-SAMPLE (trained on everyone), mix-adjusted", "full: current", "Ours", null, 0.888, 0.384, 0.365], ["botStf", "", "PitchingBot", 0.86, 0.846, 0.36, 0.351], ["This season's xFIP-", "", "Benchmark", null, null, null, 0.326], ["Pure stuff model, LEAKY (season folds), mix-adjusted", "full: test: drops the count + batter handedness", "Ours", null, 0.853, 0.308, 0.319], ["No-location model", "full: current", "Ours", 0.862, 0.865, 0.343, 0.318], ["Pure stuff model, LEAKY (season folds)", "full: test: drops the count + batter handedness", "Ours", 0.843, 0.852, 0.314, 0.316], ["No-location model, mix-adjusted", "full: current", "Ours", null, 0.867, 0.333, 0.313], ["No-location model", "quick: current", "Ours", 0.859, 0.868, 0.314, 0.294], ["No-location model", "quick: test: adds break vs. expected break", "Ours", 0.858, 0.869, 0.314, 0.293], ["No-location model, mix-adjusted", "quick: test: adds break vs. expected break", "Ours", null, 0.868, 0.309, 0.29], ["No-location model, mix-adjusted", "quick: current", "Ours", null, 0.869, 0.304, 0.29], ["No-location model, run-value target", "full: current", "Ours", 0.878, 0.883, 0.296, 0.285], ["No-location model, separate models by pitch group", "quick: current", "Ours", 0.85, 0.865, 0.299, 0.279], ["No-location model, separate models by pitch group, mix-adjusted", "quick: current", "Ours", null, 0.863, 0.294, 0.278], ["No-location model, run-value target, mix-adjusted", "full: current", "Ours", null, 0.883, 0.288, 0.276], ["Pure stuff model", "full: test: drops the count + batter handedness", "Ours", 0.879, 0.873, 0.287, 0.26], ["Pure stuff model, mix-adjusted", "full: test: drops the count + batter handedness", "Ours", null, 0.872, 0.283, 0.259], ["No-location model, run-value target", "quick: current", "Ours", 0.861, 0.863, 0.231, 0.233], ["No-location model, run-value target, mix-adjusted", "quick: current", "Ours", null, 0.859, 0.223, 0.224]], "stuff_now": {"Stuff+|": [0.439, 0.552, 0.623, 0.581], "No-location model, IN-SAMPLE (trained on everyone)|full: current": [0.41, 0.512, 0.589, 0.546], "No-location model, IN-SAMPLE (trained on everyone), mix-adjusted|full: current": [0.403, 0.503, 0.587, 0.532], "No-location model, run-value target, IN-SAMPLE (trained on everyone)|full: current": [0.391, 0.483, 0.524, 0.5], "No-location model, run-value target, IN-SAMPLE (trained on everyone), mix-adjusted|full: current": [0.384, 0.474, 0.52, 0.487], "No-location model, LEAKY (season folds)|full: current": [0.368, 0.466, 0.535, 0.495], "No-location model, LEAKY (season folds), mix-adjusted|full: current": [0.362, 0.459, 0.534, 0.485], "botStf|": [0.36, 0.473, 0.517, 0.51], "No-location model|full: current": [0.343, 0.432, 0.494, 0.449], "No-location model, run-value target, LEAKY (season folds)|full: current": [0.34, 0.437, 0.478, 0.465], "No-location model, run-value target, LEAKY (season folds), mix-adjusted|full: current": [0.333, 0.428, 0.473, 0.453], "No-location model, mix-adjusted|full: current": [0.333, 0.421, 0.488, 0.436], "Pure stuff model, LEAKY (season folds)|full: test: drops the count + batter handedness": [0.314, 0.382, 0.472, 0.383], "No-location model|quick: test: adds break vs. expected break": [0.314, 0.391, 0.457, 0.409], "No-location model|quick: current": [0.314, 0.394, 0.45, 0.411], "No-location model, mix-adjusted|quick: test: adds break vs. expected break": [0.309, 0.383, 0.455, 0.399], "Pure stuff model, LEAKY (season folds), mix-adjusted|full: test: drops the count + batter handedness": [0.308, 0.375, 0.474, 0.375], "No-location model, mix-adjusted|quick: current": [0.304, 0.382, 0.443, 0.395], "No-location model, separate models by pitch group|quick: current": [0.299, 0.379, 0.441, 0.393], "No-location model, run-value target|full: current": [0.296, 0.39, 0.427, 0.412], "No-location model, separate models by pitch group, mix-adjusted|quick: current": [0.294, 0.374, 0.44, 0.385], "No-location model, run-value target, mix-adjusted|full: current": [0.288, 0.378, 0.418, 0.4], "Pure stuff model|full: test: drops the count + batter handedness": [0.287, 0.343, 0.43, 0.33], "Pure stuff model, mix-adjusted|full: test: drops the count + batter handedness": [0.283, 0.337, 0.433, 0.324], "No-location model, run-value target|quick: current": [0.231, 0.278, 0.316, 0.289], "No-location model, run-value target, mix-adjusted|quick: current": [0.223, 0.267, 0.307, 0.277]}, "stuff_next": {"Stuff+|": [0.383, 0.446, 0.529], "No-location model, IN-SAMPLE (trained on everyone)|full: current": [0.383, 0.454, 0.54], "No-location model, IN-SAMPLE (trained on everyone), mix-adjusted|full: current": [0.382, 0.449, 0.542], "No-location model, run-value target, LEAKY (season folds)|full: current": [0.376, 0.448, 0.498], "No-location model, LEAKY (season folds), mix-adjusted|full: current": [0.374, 0.445, 0.535], "No-location model, run-value target, LEAKY (season folds), mix-adjusted|full: current": [0.372, 0.44, 0.495], "No-location model, LEAKY (season folds)|full: current": [0.372, 0.447, 0.532], "No-location model, run-value target, IN-SAMPLE (trained on everyone)|full: current": [0.367, 0.438, 0.49], "No-location model, run-value target, IN-SAMPLE (trained on everyone), mix-adjusted|full: current": [0.365, 0.432, 0.489], "botStf|": [0.351, 0.45, 0.5], "This season's xFIP-|": [0.326, 0.459, 0.426], "This season's xERA-|": [0.32, 0.358, 0.448], "Pure stuff model, LEAKY (season folds), mix-adjusted|full: test: drops the count + batter handedness": [0.319, 0.362, 0.475], "No-location model|full: current": [0.318, 0.382, 0.453], "Pure stuff model, LEAKY (season folds)|full: test: drops the count + batter handedness": [0.316, 0.361, 0.466], "No-location model, mix-adjusted|full: current": [0.313, 0.375, 0.451], "This season's FIP-|": [0.304, 0.398, 0.388], "No-location model|quick: current": [0.294, 0.353, 0.414], "No-location model|quick: test: adds break vs. expected break": [0.293, 0.351, 0.417], "No-location model, mix-adjusted|quick: test: adds break vs. expected break": [0.29, 0.345, 0.416], "No-location model, mix-adjusted|quick: current": [0.29, 0.343, 0.408], "No-location model, run-value target|full: current": [0.285, 0.351, 0.399], "No-location model, separate models by pitch group|quick: current": [0.279, 0.335, 0.403], "No-location model, separate models by pitch group, mix-adjusted|quick: current": [0.278, 0.332, 0.404], "No-location model, run-value target, mix-adjusted|full: current": [0.276, 0.338, 0.389], "Pure stuff model|full: test: drops the count + batter handedness": [0.26, 0.292, 0.391], "Pure stuff model, mix-adjusted|full: test: drops the count + batter handedness": [0.259, 0.291, 0.4], "No-location model, run-value target|quick: current": [0.233, 0.246, 0.293], "No-location model, run-value target, mix-adjusted|quick: current": [0.224, 0.234, 0.282], "This season's ERA-|": [0.212, 0.225, 0.262]}, "stuff_r2": {"No-location model, IN-SAMPLE (trained on everyone)|full: current": [0.143, 0.148, 0.005, 0.148], "Stuff+|": [0.143, null, null, 0.143], "No-location model, LEAKY (season folds)|full: current": [0.135, 0.143, 0.008, 0.143], "No-location model, run-value target, LEAKY (season folds)|full: current": [0.139, null, null, 0.139], "No-location model, run-value target, IN-SAMPLE (trained on everyone)|full: current": [0.132, null, null, 0.132], "Pure stuff model, LEAKY (season folds)|full: test: drops the count + batter handedness": [0.096, 0.119, 0.023, 0.119], "botStf|": [0.119, null, null, 0.119], "No-location model|full: current": [0.097, 0.114, 0.017, 0.114], "No-location model|quick: test: adds break vs. expected break": [0.082, 0.108, 0.026, 0.108], "No-location model|quick: current": [0.083, 0.108, 0.025, 0.108], "No-location model, separate models by pitch group|quick: current": [0.074, 0.104, 0.03, 0.104], "This season's xFIP-|": [0.102, null, null, 0.102], "This season's xERA-|": [0.099, null, null, 0.099], "Pure stuff model|full: test: drops the count + batter handedness": [0.063, 0.094, 0.031, 0.094], "This season's FIP-|": [0.088, null, null, 0.088], "No-location model, run-value target|full: current": [0.077, null, null, 0.077], "No-location model, run-value target|quick: current": [0.05, null, null, 0.05], "This season's ERA-|": [0.04, null, null, 0.04]}, "stuff_leak": {"No-location model, IN-SAMPLE (trained on everyone)|full: current": [0.148, 0.063, 0.03], "Stuff+|": [0.143, 0.059, 0.031], "No-location model, LEAKY (season folds)|full: current": [0.143, 0.06, 0.011], "No-location model, run-value target, LEAKY (season folds)|full: current": [0.139, 0.066, 0.012], "No-location model, run-value target, IN-SAMPLE (trained on everyone)|full: current": [0.132, 0.058, 0.037], "Pure stuff model, LEAKY (season folds)|full: test: drops the count + batter handedness": [0.119, 0.053, 0.035], "botStf|": [0.119, 0.045, -0.011], "No-location model|full: current": [0.114, 0.039, -0.007], "No-location model|quick: test: adds break vs. expected break": [0.108, 0.039, 0.005], "No-location model|quick: current": [0.108, 0.039, -0.006], "No-location model, separate models by pitch group|quick: current": [0.104, 0.037, 0.004], "This season's xFIP-|": [0.102, null, null], "This season's xERA-|": [0.099, null, null], "Pure stuff model|full: test: drops the count + batter handedness": [0.094, 0.036, 0.015], "This season's FIP-|": [0.088, null, null], "No-location model, run-value target|full: current": [0.077, 0.029, -0.008], "No-location model, run-value target|quick: current": [0.05, 0.023, 0.018], "This season's ERA-|": [0.04, null, null]}, "stuff_prof": [["This season\u2019s xFIP-", "benchmark", 0.558, 0.294, 0.327, 0.103, 0.075], ["Career ERA- (other seasons, not next)", "benchmark", 0.173, null, 0.23, 0.048, null], ["Stuff+", "FanGraphs", 0.424, 0.347, 0.383, 0.143, 0.105], ["botStf", "PitchingBot", 0.348, 0.304, 0.356, 0.122, 0.089], ["No-location model", "honest, re-weighted", 0.378, 0.279, 0.338, 0.114, 0.084], ["No-location model", "honest, as is", 0.328, 0.261, 0.319, 0.098, 0.072], ["Pure stuff model", "honest, re-weighted", 0.318, 0.252, 0.311, 0.096, 0.07], ["No-location model, run-value target", "honest, as is", 0.281, 0.219, 0.287, 0.078, 0.058], ["Pure stuff model", "honest, as is", 0.288, 0.21, 0.262, 0.064, 0.047], ["No-location model, run-value target", "LEAKY, as is", 0.333, 0.339, 0.379, 0.141, 0.104], ["No-location model", "LEAKY, re-weighted", 0.394, 0.347, 0.378, 0.143, 0.104], ["No-location model", "LEAKY, as is", 0.364, 0.356, 0.373, 0.135, 0.097], ["Pure stuff model", "LEAKY, re-weighted", 0.341, 0.317, 0.346, 0.12, 0.085], ["Pure stuff model", "LEAKY, as is", 0.323, 0.299, 0.316, 0.095, 0.067], ["No-location model", "IN-SAMPLE, re-weighted", 0.421, 0.339, 0.387, 0.149, 0.111], ["No-location model", "IN-SAMPLE, as is", 0.396, 0.349, 0.385, 0.145, 0.107], ["No-location model, run-value target", "IN-SAMPLE, as is", 0.381, 0.338, 0.372, 0.136, 0.099]], "loc_score": [["Full model, run-value target, LEAKY (season folds)", "full: current", "Ours", 0.647, 0.696, 0.408, 0.36], ["Full model, run-value target, IN-SAMPLE (trained on everyone)", "full: current", "Ours", 0.698, 0.731, 0.466, 0.36], ["Pitching+", "", "FanGraphs", 0.641, 0.698, 0.47, 0.358], ["Full model, run-value target, LEAKY (season folds), mix-adjusted", "full: current", "Ours", null, 0.693, 0.402, 0.356], ["Full model, run-value target, IN-SAMPLE (trained on everyone), mix-adjusted", "full: current", "Ours", null, 0.731, 0.461, 0.353], ["Full model, IN-SAMPLE (trained on everyone)", "full: current", "Ours", 0.673, 0.72, 0.456, 0.352], ["Full model, IN-SAMPLE (trained on everyone), mix-adjusted", "full: current", "Ours", null, 0.721, 0.446, 0.344], ["Full model, LEAKY (season folds)", "full: current", "Ours", 0.641, 0.684, 0.417, 0.336], ["Full model, LEAKY (season folds), mix-adjusted", "full: current", "Ours", null, 0.686, 0.408, 0.332], ["This season's xFIP-", "", "Benchmark", null, null, null, 0.326], ["Full model", "full: test: adds plate_z", "Ours", 0.659, 0.699, 0.401, 0.299], ["Full model, LEAKY (season folds)", "quick: current", "Ours", 0.605, 0.672, 0.385, 0.295], ["botOvr", "", "PitchingBot", 0.645, 0.674, 0.393, 0.294], ["Full model, mix-adjusted", "full: test: adds plate_z", "Ours", null, 0.704, 0.389, 0.293], ["Full model, LEAKY (season folds), mix-adjusted", "quick: current", "Ours", null, 0.673, 0.375, 0.293], ["Full model", "full: current", "Ours", 0.667, 0.698, 0.396, 0.291], ["Full model, mix-adjusted", "full: current", "Ours", null, 0.702, 0.385, 0.283], ["Full model, IN-SAMPLE (trained on everyone)", "quick: current", "Ours", 0.645, 0.69, 0.39, 0.272], ["Full model, IN-SAMPLE (trained on everyone), mix-adjusted", "quick: current", "Ours", null, 0.701, 0.375, 0.26], ["Full model", "quick: test: adds plate_z", "Ours", 0.651, 0.698, 0.366, 0.259], ["Full model", "quick: old, Dec 08: uses plate_x_batter + plate_z instead of x_edge_dist + inside_half", "Ours", 0.651, 0.698, 0.366, 0.256], ["Full model, mix-adjusted", "quick: test: adds plate_z", "Ours", null, 0.704, 0.352, 0.249], ["Full model, mix-adjusted", "quick: old, Dec 08: uses plate_x_batter + plate_z instead of x_edge_dist + inside_half", "Ours", null, 0.704, 0.352, 0.248], ["Full model", "quick: test: adds break vs. expected break", "Ours", 0.655, 0.691, 0.357, 0.247], ["Full model", "quick: current", "Ours", 0.651, 0.69, 0.357, 0.242], ["Full model, run-value target", "full: current", "Ours", 0.72, 0.754, 0.355, 0.242], ["Full model, mix-adjusted", "quick: test: adds break vs. expected break", "Ours", null, 0.695, 0.344, 0.238], ["Full model, run-value target, LEAKY (season folds)", "quick: current", "Ours", 0.471, 0.508, 0.309, 0.236], ["Full model, run-value target, LEAKY (season folds), mix-adjusted", "quick: current", "Ours", null, 0.538, 0.305, 0.236], ["Full model, mix-adjusted", "quick: current", "Ours", null, 0.698, 0.343, 0.235], ["Full model, run-value target, mix-adjusted", "full: current", "Ours", null, 0.756, 0.343, 0.232], ["Full model, separate models by pitch group", "quick: current", "Ours", 0.638, 0.671, 0.347, 0.23], ["Full model, separate models by pitch group, mix-adjusted", "quick: current", "Ours", null, 0.677, 0.335, 0.226], ["Full model, run-value target", "quick: current", "Ours", 0.704, 0.738, 0.289, 0.192], ["Full model, run-value target, mix-adjusted", "quick: current", "Ours", null, 0.742, 0.278, 0.184]], "loc_now": {"Pitching+|": [0.47, 0.629, 0.65, 0.711], "Full model, run-value target, IN-SAMPLE (trained on everyone)|full: current": [0.466, 0.612, 0.606, 0.68], "Full model, run-value target, IN-SAMPLE (trained on everyone), mix-adjusted|full: current": [0.461, 0.603, 0.599, 0.667], "Full model, IN-SAMPLE (trained on everyone)|full: current": [0.456, 0.613, 0.641, 0.691], "Full model, IN-SAMPLE (trained on everyone), mix-adjusted|full: current": [0.446, 0.601, 0.633, 0.673], "Full model, LEAKY (season folds)|full: current": [0.417, 0.572, 0.591, 0.649], "Full model, run-value target, LEAKY (season folds)|full: current": [0.408, 0.562, 0.55, 0.639], "Full model, LEAKY (season folds), mix-adjusted|full: current": [0.408, 0.56, 0.583, 0.634], "Full model, run-value target, LEAKY (season folds), mix-adjusted|full: current": [0.402, 0.553, 0.544, 0.628], "Full model|full: test: adds plate_z": [0.401, 0.556, 0.569, 0.627], "Full model|full: current": [0.396, 0.549, 0.558, 0.624], "botOvr|": [0.393, 0.553, 0.56, 0.612], "Full model, IN-SAMPLE (trained on everyone)|quick: current": [0.39, 0.529, 0.549, 0.598], "Full model, mix-adjusted|full: test: adds plate_z": [0.389, 0.542, 0.557, 0.61], "Full model, LEAKY (season folds)|quick: current": [0.385, 0.53, 0.543, 0.6], "Full model, mix-adjusted|full: current": [0.385, 0.536, 0.548, 0.607], "Full model, LEAKY (season folds), mix-adjusted|quick: current": [0.375, 0.518, 0.535, 0.584], "Full model, IN-SAMPLE (trained on everyone), mix-adjusted|quick: current": [0.375, 0.51, 0.532, 0.576], "Full model|quick: test: adds plate_z": [0.366, 0.506, 0.519, 0.58], "Full model|quick: old, Dec 08: uses plate_x_batter + plate_z instead of x_edge_dist + inside_half": [0.366, 0.51, 0.52, 0.58], "Full model|quick: test: adds break vs. expected break": [0.357, 0.496, 0.51, 0.571], "Full model|quick: current": [0.357, 0.5, 0.505, 0.571], "Full model, run-value target|full: current": [0.355, 0.503, 0.48, 0.583], "Full model, mix-adjusted|quick: old, Dec 08: uses plate_x_batter + plate_z instead of x_edge_dist + inside_half": [0.352, 0.494, 0.507, 0.559], "Full model, mix-adjusted|quick: test: adds plate_z": [0.352, 0.49, 0.505, 0.559], "Full model, separate models by pitch group|quick: current": [0.347, 0.488, 0.496, 0.561], "Full model, mix-adjusted|quick: test: adds break vs. expected break": [0.344, 0.479, 0.498, 0.551], "Full model, run-value target, mix-adjusted|full: current": [0.343, 0.488, 0.467, 0.565], "Full model, mix-adjusted|quick: current": [0.343, 0.483, 0.493, 0.55], "Full model, separate models by pitch group, mix-adjusted|quick: current": [0.335, 0.476, 0.486, 0.545], "Full model, run-value target, LEAKY (season folds)|quick: current": [0.309, 0.426, 0.41, 0.492], "Full model, run-value target, LEAKY (season folds), mix-adjusted|quick: current": [0.305, 0.416, 0.403, 0.478], "Full model, run-value target|quick: current": [0.289, 0.405, 0.382, 0.471], "Full model, run-value target, mix-adjusted|quick: current": [0.278, 0.391, 0.369, 0.457]}, "loc_next": {"Full model, run-value target, LEAKY (season folds)|full: current": [0.36, 0.458, 0.467], "Full model, run-value target, IN-SAMPLE (trained on everyone)|full: current": [0.36, 0.453, 0.47], "Pitching+|": [0.358, 0.453, 0.495], "Full model, run-value target, LEAKY (season folds), mix-adjusted|full: current": [0.356, 0.451, 0.461], "Full model, run-value target, IN-SAMPLE (trained on everyone), mix-adjusted|full: current": [0.353, 0.443, 0.463], "Full model, IN-SAMPLE (trained on everyone)|full: current": [0.352, 0.448, 0.495], "Full model, IN-SAMPLE (trained on everyone), mix-adjusted|full: current": [0.344, 0.437, 0.49], "Full model, LEAKY (season folds)|full: current": [0.336, 0.434, 0.479], "Full model, LEAKY (season folds), mix-adjusted|full: current": [0.332, 0.428, 0.474], "This season's xFIP-|": [0.326, 0.459, 0.426], "This season's xERA-|": [0.32, 0.358, 0.448], "This season's FIP-|": [0.304, 0.398, 0.388], "Full model|full: test: adds plate_z": [0.299, 0.394, 0.426], "Full model, LEAKY (season folds)|quick: current": [0.295, 0.385, 0.424], "botOvr|": [0.294, 0.388, 0.412], "Full model, mix-adjusted|full: test: adds plate_z": [0.293, 0.386, 0.42], "Full model, LEAKY (season folds), mix-adjusted|quick: current": [0.293, 0.381, 0.422], "Full model|full: current": [0.291, 0.391, 0.415], "Full model, mix-adjusted|full: current": [0.283, 0.381, 0.409], "Full model, IN-SAMPLE (trained on everyone)|quick: current": [0.272, 0.361, 0.398], "Full model, IN-SAMPLE (trained on everyone), mix-adjusted|quick: current": [0.26, 0.348, 0.385], "Full model|quick: test: adds plate_z": [0.259, 0.339, 0.373], "Full model|quick: old, Dec 08: uses plate_x_batter + plate_z instead of x_edge_dist + inside_half": [0.256, 0.342, 0.369], "Full model, mix-adjusted|quick: test: adds plate_z": [0.249, 0.329, 0.364], "Full model, mix-adjusted|quick: old, Dec 08: uses plate_x_batter + plate_z instead of x_edge_dist + inside_half": [0.248, 0.331, 0.361], "Full model|quick: test: adds break vs. expected break": [0.247, 0.332, 0.361], "Full model|quick: current": [0.242, 0.327, 0.35], "Full model, run-value target|full: current": [0.242, 0.341, 0.336], "Full model, mix-adjusted|quick: test: adds break vs. expected break": [0.238, 0.322, 0.353], "Full model, run-value target, LEAKY (season folds)|quick: current": [0.236, 0.312, 0.326], "Full model, run-value target, LEAKY (season folds), mix-adjusted|quick: current": [0.236, 0.305, 0.319], "Full model, mix-adjusted|quick: current": [0.235, 0.318, 0.344], "Full model, run-value target, mix-adjusted|full: current": [0.232, 0.326, 0.323], "Full model, separate models by pitch group|quick: current": [0.23, 0.318, 0.339], "Full model, separate models by pitch group, mix-adjusted|quick: current": [0.226, 0.313, 0.336], "This season's ERA-|": [0.212, 0.225, 0.262], "Full model, run-value target|quick: current": [0.192, 0.25, 0.252], "Full model, run-value target, mix-adjusted|quick: current": [0.184, 0.241, 0.241]}, "loc_r2": {"Full model, IN-SAMPLE (trained on everyone)|full: current": [0.12, 0.134, 0.015, 0.134], "Full model, LEAKY (season folds)|full: current": [0.109, 0.127, 0.018, 0.127], "Full model, run-value target, LEAKY (season folds)|full: current": [0.126, null, null, 0.126], "Full model, run-value target, IN-SAMPLE (trained on everyone)|full: current": [0.126, null, null, 0.126], "Pitching+|": [0.124, null, null, 0.124], "Full model, LEAKY (season folds)|quick: current": [0.083, 0.107, 0.023, 0.107], "This season's xFIP-|": [0.102, null, null, 0.102], "Full model|full: test: adds plate_z": [0.084, 0.1, 0.016, 0.1], "This season's xERA-|": [0.099, null, null, 0.099], "Full model|full: current": [0.08, 0.096, 0.016, 0.096], "Full model, IN-SAMPLE (trained on everyone)|quick: current": [0.069, 0.094, 0.026, 0.094], "This season's FIP-|": [0.088, null, null, 0.088], "botOvr|": [0.081, null, null, 0.081], "Full model|quick: test: adds plate_z": [0.062, 0.081, 0.019, 0.081], "Full model|quick: old, Dec 08: uses plate_x_batter + plate_z instead of x_edge_dist + inside_half": [0.061, 0.081, 0.02, 0.081], "Full model|quick: test: adds break vs. expected break": [0.056, 0.075, 0.019, 0.075], "Full model|quick: current": [0.054, 0.072, 0.018, 0.072], "Full model, separate models by pitch group|quick: current": [0.048, 0.068, 0.02, 0.068], "Full model, run-value target, LEAKY (season folds)|quick: current": [0.051, null, null, 0.051], "Full model, run-value target|full: current": [0.046, null, null, 0.046], "This season's ERA-|": [0.04, null, null, 0.04], "Full model, run-value target|quick: current": [0.031, null, null, 0.031]}, "loc_leak": {"Full model, IN-SAMPLE (trained on everyone)|full: current": [0.134, 0.051, 0.015], "Full model, LEAKY (season folds)|full: current": [0.127, 0.049, 0.005], "Full model, run-value target, LEAKY (season folds)|full: current": [0.126, 0.04, -0.046], "Full model, run-value target, IN-SAMPLE (trained on everyone)|full: current": [0.126, 0.036, -0.009], "Pitching+|": [0.124, 0.033, -0.016], "Full model, LEAKY (season folds)|quick: current": [0.107, 0.04, 0.003], "This season's xFIP-|": [0.102, null, null], "Full model|full: test: adds plate_z": [0.1, 0.033, 0.001], "This season's xERA-|": [0.099, null, null], "Full model|full: current": [0.096, 0.031, -0.006], "Full model, IN-SAMPLE (trained on everyone)|quick: current": [0.094, 0.038, 0.028], "This season's FIP-|": [0.088, null, null], "botOvr|": [0.081, 0.013, -0.065], "Full model|quick: test: adds plate_z": [0.081, 0.028, 0.007], "Full model|quick: old, Dec 08: uses plate_x_batter + plate_z instead of x_edge_dist + inside_half": [0.081, 0.028, 0.005], "Full model|quick: test: adds break vs. expected break": [0.075, 0.028, 0.007], "Full model|quick: current": [0.072, 0.023, -0.001], "Full model, separate models by pitch group|quick: current": [0.068, 0.025, 0.017], "Full model, run-value target, LEAKY (season folds)|quick: current": [0.051, 0.006, -0.038], "Full model, run-value target|full: current": [0.046, 0.002, -0.071], "This season's ERA-|": [0.04, null, null], "Full model, run-value target|quick: current": [0.031, 0.001, -0.047]}, "loc_prof": [["This season\u2019s xFIP-", "benchmark", 0.558, 0.294, 0.327, 0.103, 0.075], ["Career ERA- (other seasons, not next)", "benchmark", 0.173, null, 0.23, 0.048, null], ["Pitching+", "FanGraphs", 0.456, 0.338, 0.354, 0.121, 0.087], ["botOvr", "PitchingBot", 0.386, 0.252, 0.292, 0.08, 0.058], ["Full model", "honest, re-weighted", 0.364, 0.29, 0.309, 0.095, 0.067], ["Full model", "honest, as is", 0.378, 0.263, 0.285, 0.076, 0.054], ["Full model, run-value target", "honest, as is", 0.314, 0.184, 0.233, 0.041, 0.032], ["Full model, run-value target", "LEAKY, as is", 0.392, 0.338, 0.356, 0.123, 0.089], ["Full model", "LEAKY, re-weighted", 0.388, 0.357, 0.356, 0.126, 0.089], ["Full model", "LEAKY, as is", 0.409, 0.333, 0.331, 0.105, 0.074], ["Full model", "IN-SAMPLE, re-weighted", 0.417, 0.358, 0.367, 0.135, 0.096], ["Full model, run-value target", "IN-SAMPLE, as is", 0.45, 0.347, 0.358, 0.125, 0.089], ["Full model", "IN-SAMPLE, as is", 0.442, 0.34, 0.348, 0.117, 0.083]], "season": {"per_season": {"2020": {"n": 134, "Stuff+": 0.28763185551585424, "Pitching+": 0.3617878306335307, "botStf": 0.3447059914444999, "botOvr": 0.3192610342512081, "honest_noloc": 0.3362635584290472, "honest_full": 0.3016503242826843, "insample_full": 0.3198114868272588, "insample_noloc": 0.34126767629075677, "leaky_noloc": 0.3077209466249234, "leaky_full": 0.2768751517779381, "xfip": 0.5567951721030017}, "2021": {"n": 312, "Stuff+": 0.498175670127162, "Pitching+": 0.534096288245829, "botStf": 0.380984481235555, "botOvr": 0.4544673991341277, "honest_noloc": 0.423225037568905, "honest_full": 0.4121575610798791, "insample_full": 0.47164430648454714, "insample_noloc": 0.45637182725370407, "leaky_noloc": 0.42695617003468395, "leaky_full": 0.44288835586241593, "xfip": 0.6237895984870173}, "2022": {"n": 320, "Stuff+": 0.45426716543734424, "Pitching+": 0.4308119372522863, "botStf": 0.370641376328219, "botOvr": 0.37980939245185763, "honest_noloc": 0.39392946976543347, "honest_full": 0.34189806280080837, "insample_full": 0.3880229530399104, "insample_noloc": 0.42043520679368634, "leaky_noloc": 0.39281192430463235, "leaky_full": 0.3620402278234798, "xfip": 0.544477059775753}, "2023": {"n": 323, "Stuff+": 0.40309628113376694, "Pitching+": 0.4402154117733219, "botStf": 0.3439624073312604, "botOvr": 0.3410328096815581, "honest_noloc": 0.38651514708405255, "honest_full": 0.3598495752575465, "insample_full": 0.4102127954828276, "insample_noloc": 0.42216543076362373, "leaky_noloc": 0.40091851555328406, "leaky_full": 0.37255774893797944, "xfip": 0.5893374632272352}, "2024": {"n": 315, "Stuff+": 0.37366670620131653, "Pitching+": 0.4410618433603229, "botStf": 0.319329974690947, "botOvr": 0.36928586595395013, "honest_noloc": 0.35960405007566437, "honest_full": 0.36681659588924614, "insample_full": 0.42632069712947035, "insample_noloc": 0.42234755302887295, "leaky_noloc": 0.40197393366867146, "leaky_full": 0.4114641908172905, "xfip": 0.5346934548965566}, "2025": {"n": 320, "Stuff+": 0.43943088127298685, "Pitching+": 0.4303475813071588, "botStf": 0.33373212773605887, "botOvr": 0.37408681185897336, "honest_noloc": 0.36398848718703924, "honest_full": 0.36169509214584267, "insample_full": 0.4218429148926894, "insample_noloc": 0.4189545409424781, "leaky_noloc": 0.39067609044417706, "leaky_full": 0.3876771493478075, "xfip": 0.5177230724450173}}, "boot": {"Stuff+": [0.03228210269464584, -0.012894758566804485, 0.07609658923184097], "Pitching+": [0.03100510975932448, -0.019956811856501833, 0.08016846124759369], "botStf": [0.004930066644214394, -0.04079588938563842, 0.049452579542061496], "botOvr": [0.04142917578536685, -0.02140597685658906, 0.10310547576495667], "insample_noloc": [-0.0212936834395469, -0.04474378551582221, 0.002109962323409993], "insample_full": [-0.003865896915565624, -0.0276459966644967, 0.020270155349963508], "xfip": [-0.0016593599431350414, -0.06298855964802444, 0.05953575285903487]}}};
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const f3=v=>v==null?'–':(v<0?'−':'')+Math.abs(v).toFixed(3).replace(/^0/,'');
+const sg=v=>v==null?'–':(v>=0?'+':'−')+Math.abs(v).toFixed(3).replace(/^0/,'');
+
+function parse(name,ver,src){
+  if(src==='FanGraphs'||src==='PitchingBot') return {kind:src==='FanGraphs'?'fg':'bot',label:name,saw:src,target:'',mode:'',note:''};
+  if(src==='Benchmark') return {kind:'bench',label:name,saw:'actual stat',target:'',mode:'',note:''};
+  const saw=/IN-SAMPLE/.test(name)?'IN-SAMPLE':/LEAKY/.test(name)?'LEAKY':'honest';
+  const base=/^Pure/.test(name)?'Pure stuff model':/^No-location/.test(name)?'No-location model':'Full model';
+  const target=/run-value target/.test(name)?'Run value':'Multi-step';
+  const [mode,...rest]=(ver||'').split(': ');
+  let note=rest.join(': ').replace(/^current$/,'').replace(/^test: /,'').replace(/^old, ([^:]+): /,'old ($1): ');
+  if(/pitch group/.test(name)) note=(note?note+'; ':'')+'separate models by pitch group';
+  if(base==='Pure stuff model') note='';
+  return {kind:'ours',label:base,saw,target,mode,note};
+}
+const chip=p=>p.kind==='fg'?'<span class="c fg">FanGraphs</span>':p.kind==='bot'?'<span class="c bench">PitchingBot</span>':p.kind==='bench'?'<span class="c bench">actual stat</span>':`<span class="c ${p.saw}">${p.saw}</span>`;
+const sawRank={honest:0,LEAKY:1,'IN-SAMPLE':2,FanGraphs:3,PitchingBot:-1,'actual stat':-2};
+
+// cols: {v(row), num, bar, fmt, html, sort, key}. Rows with sortFirst sort to the top on that column.
+function fill(id,rows,cols,cls,start){
+  const t=document.getElementById(id),tb=t.tBodies[0];
+  const max=cols.map(c=>c.bar?Math.max(...rows.map(r=>Math.abs(c.v(r)??0)),1e-9):0);
+  tb.innerHTML=rows.map(r=>`<tr class="${cls?cls(r):''}">`+cols.map((c,i)=>{
+    const v=c.v(r), k=c.key?' k':'';
+    if(c.num){const w=c.bar&&v!=null?Math.max(0,v)/max[i]:0;return `<td class="n${k}" data-v="${c.sort?c.sort(r):(v??'')}">${c.bar?`<s style="width:calc((100% - 20px) * ${w.toFixed(3)})"></s>`:''}<em>${(c.fmt||f3)(v)}</em></td>`}
+    return `<td class="l${k}" data-v="${esc(c.sort?c.sort(r):v)}">${c.html?c.html(r):esc(v)}</td>`;
+  }).join('')+'</tr>').join('');
+  t.querySelectorAll('th').forEach(th=>th.removeAttribute('aria-sort'));
+  if(start) sortBy(t,start[0],start[1]);
+}
+function sortBy(t,i,dir){
+  const th=t.tHead.rows[0].cells[i];
+  t.querySelectorAll('th').forEach(x=>x.removeAttribute('aria-sort'));
+  th.setAttribute('aria-sort',dir>0?'ascending':'descending');
+  const rs=[...t.tBodies[0].rows];
+  rs.sort((a,b)=>{const x=a.cells[i].dataset.v,y=b.cells[i].dataset.v;
+    if(x===''&&y!=='')return 1;if(y===''&&x!=='')return -1;
+    const nx=parseFloat(x),ny=parseFloat(y);
+    return (!isNaN(nx)&&!isNaN(ny)?nx-ny:x.localeCompare(y))*dir;});
+  rs.forEach(r=>t.tBodies[0].appendChild(r));
+}
+function sortable(t){
+  [...t.tHead.rows[0].cells].forEach((th,i)=>{
+    th.tabIndex=0;
+    const go=()=>sortBy(t,i,th.getAttribute('aria-sort')==='descending'?1:-1);
+    th.addEventListener('click',go);th.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go()}});
+  });
+}
+document.querySelectorAll('table.sortable').forEach(sortable);
+
+const gradeCell=r=>`<span class="name">${esc(r.p.label)}</span>${r.p.note?`<span class="sub">${esc(r.p.note)}</span>`:''}`;
+const sawCol={v:r=>r.p.saw,sort:r=>sawRank[r.p.saw],html:r=>chip(r.p)};
+const fgRow=r=>r.p.kind==='fg'?'fg':'';
+const isFG=r=>r.p.kind==='fg';
+// gap column: FanGraphs row shows "–" but sorts first (ascending)
+const gapCol=f=>({v:r=>isFG(r)?null:f(r),num:1,key:1,sort:r=>isFG(r)?-1:(f(r)??99)});
+
+// ---- 1. Honest ceiling
+function ceiling(g){
+  const rows=D[g+'_score'].filter(r=>!/mix-adjusted/.test(r[0])).map(r=>({p:parse(r[0],r[1],r[2]),stab:r[4],now:r[5],next:r[6]}));
+  const fg=rows.find(isFG);
+  fill('t-ceiling',rows,[{v:r=>r.p.label,html:gradeCell},sawCol,{v:r=>r.p.target},{v:r=>r.p.mode},{v:r=>r.stab,num:1,bar:1},{v:r=>r.now,num:1,bar:1},{v:r=>r.next,num:1,bar:1},
+    gapCol(r=>r.next==null?null:Math.abs(r.next-fg.next))],fgRow,[7,1]);
+}
+// ---- 2. Fingerprint
+function print(g){
+  const P=D[g+'_prof'], fg=P.find(r=>r[1]==='FanGraphs');
+  const rows=P.map(r=>{
+    const ours=/honest|LEAKY|IN-SAMPLE/.test(r[1]);
+    const p=ours?{kind:'ours',label:r[0].replace(', run-value target',''),saw:r[1].split(',')[0],target:/run-value/.test(r[0])?'Run value':'Multi-step'}:r[1]==='benchmark'?{kind:'bench',label:r[0],saw:'actual stat'}:{kind:r[1]==='FanGraphs'?'fg':'bot',label:r[0],saw:r[1]};
+    const vals=r.slice(2,7);
+    const gap=r[1]==='benchmark'||r[1]==='FanGraphs'?null:vals.reduce((s,v,i)=>s+Math.abs(v-fg[2+i]),0)/5;
+    return {p,ver:ours?(p.target+', '+r[1].split(', ')[1]):'',vals,gap};
+  });
+  const best=Math.min(...rows.filter(r=>r.p.kind==='ours').map(r=>r.gap));
+  fill('t-print',rows,[{v:r=>r.p.label,html:r=>`<span class="name">${esc(r.p.label)}</span>`},sawCol,{v:r=>r.ver},
+    ...[0,1,2,3,4].map(i=>({v:r=>r.vals[i],num:1,bar:1})),gapCol(r=>r.gap)],r=>isFG(r)?'fg':(r.gap===best?'top':''),[8,1]);
+}
+// ---- 3. Same season
+function now(g){
+  const N=D[g+'_now'],X=D[g+'_next'];
+  const rows=Object.entries(N).filter(([k])=>!/mix-adjusted/.test(k)&&!/quick:|test:|old,/.test(k)).map(([k,v])=>{const [n,ver]=k.split('|');return {p:parse(n,ver,ver?'Ours':(/^bot/.test(n)?'PitchingBot':'FanGraphs')),v,next:(X[k]||[])[0]}});
+  const fg=rows.find(isFG);
+  fill('t-now',rows,[{v:r=>r.p.label,html:gradeCell},sawCol,{v:r=>r.p.target},{v:r=>r.v[0],num:1,bar:1,key:1},...[1,2,3].map(i=>({v:r=>r.v[i],num:1,bar:1})),{v:r=>r.next,num:1,bar:1},
+    {v:r=>isFG(r)?null:Math.abs(r.v[0]-fg.v[0]),num:1,sort:r=>isFG(r)?-1:Math.abs(r.v[0]-fg.v[0])}],fgRow,[8,1]);
+}
+// ---- 4. Luck
+function ind(g){
+  const L=D[g+'_leak'];
+  const rows=Object.entries(L).filter(([k])=>!/quick:|old,/.test(k)&&!/^This season/.test(k)&&!/adds plate_z/.test(k)).map(([k,v])=>{const [n,ver]=k.split('|');return {p:parse(n,ver,ver?'Ours':(/^bot/.test(n)?'PitchingBot':'FanGraphs')),v}});
+  fill('t-ind',rows,[{v:r=>r.p.label,html:gradeCell},sawCol,{v:r=>r.p.target},{v:r=>r.v[2],num:1,fmt:sg,key:1},{v:r=>r.v[0],num:1,bar:1},{v:r=>r.v[1],num:1,bar:1}],fgRow,[3,-1]);
+}
+// ---- 5. Seasons
+{
+  const S=D.season.per_season;
+  const rows=Object.keys(S).map(y=>({y,...S[y]}));
+  fill('t-seasons',rows,[{v:r=>r.y,html:r=>`<span class="name">${r.y}</span>${r.y==='2021'||r.y==='2022'?'<span class="sub">reported training season</span>':r.y==='2020'?'<span class="sub">60-game season</span>':''}`},
+    {v:r=>r.n,num:1,fmt:v=>String(v)},{v:r=>r['Stuff+'],num:1,bar:1},{v:r=>r.honest_noloc,num:1,bar:1},{v:r=>r['Stuff+']-r.honest_noloc,num:1,fmt:sg,key:1},
+    {v:r=>r['Pitching+'],num:1,bar:1},{v:r=>r.honest_full,num:1,bar:1},{v:r=>r['Pitching+']-r.honest_full,num:1,fmt:sg},{v:r=>r.xfip,num:1,bar:1}],
+    r=>r.y==='2021'||r.y==='2022'?'fg':'',[4,-1]);
+}
+const draw={'t-ceiling':ceiling,'t-print':print,'t-now':now,'t-ind':ind};
+document.querySelectorAll('.tabs').forEach(tb=>{
+  const id=tb.dataset.for;
+  tb.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
+    tb.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b));draw[id](b.dataset.g);});
+  draw[id]('stuff');
+});
+
+// ---- Picture: chart + its table
+const svg=document.getElementById('hero-chart');
+const pick=(g,ver,name)=>D[g+'_prof'].find(r=>r[1]===ver&&(!name||r[0]===name));
+const panels=[
+  {t:'Stuff only: no-location model vs Stuff+',g:'stuff',m:'No-location model',fg:'Stuff+'},
+  {t:'Stuff + location: full model vs Pitching+',g:'loc',m:'Full model',fg:'Pitching+'}];
+const meas=['This season\'s ERA-','Career ERA-','Next season\'s ERA-'];
+const vers=[['honest, as is','--hon','honest'],['LEAKY, as is','--lk','LEAKY'],['IN-SAMPLE, as is','--or','IN-SAMPLE']];
+{
+  const rows=[];
+  panels.forEach(P=>{
+    const fg=pick(P.g,'FanGraphs');
+    rows.push({p:{kind:'fg',label:P.fg},cmp:P.fg,vals:fg.slice(2,5),gap:null});
+    vers.forEach(([v,,saw])=>{const r=pick(P.g,v,P.m);const vals=r.slice(2,5);
+      rows.push({p:{kind:'ours',saw,label:P.m},cmp:P.fg,vals,gap:vals.reduce((s,x,i)=>s+Math.abs(x-fg[2+i]),0)/3});});
+  });
+  fill('t-hero',rows,[{v:r=>r.cmp,html:r=>`<span class="name">${esc(r.cmp)}</span>`},{v:r=>r.p.saw||'FanGraphs',sort:r=>r.cmp+sawRank[r.p.saw||'FanGraphs'],html:r=>r.p.kind==='fg'?chip(r.p):`${esc(r.p.label)} ${chip(r.p)}`},
+    ...[0,1,2].map(i=>({v:r=>r.vals[i],num:1,bar:1})),{v:r=>r.gap,num:1,key:1,sort:r=>r.gap==null?-1:r.gap}],fgRow);
+}
+function hero(){
+  const W=svg.clientWidth||800, two=W>=720, pw=two?(W-24)/2:W, rowH=46, top=34, ph=top+rowH*3+30;
+  const H=two?ph:ph*2+16;
+  svg.setAttribute('viewBox',`0 0 ${W} ${H}`);svg.setAttribute('height',H);
+  const lo=.15,hi=.5;
+  let out='';
+  panels.forEach((P,k)=>{
+    const ox=two?k*(pw+24):0, oy=two?0:k*(ph+16), lab=Math.min(150,pw*.34), x0=ox+lab, x1=ox+pw-40;
+    const X=v=>x0+(v-lo)/(hi-lo)*(x1-x0);
+    out+=`<text x="${ox}" y="${oy+16}" font-family="Outfit,Inter,sans-serif" font-weight="600" font-size="16" fill="var(--ink)">${esc(P.t)}</text>`;
+    [.2,.3,.4,.5].forEach(v=>{out+=`<line x1="${X(v)}" x2="${X(v)}" y1="${oy+top-6}" y2="${oy+top+rowH*3-10}" stroke="var(--line)"/><text x="${X(v)}" y="${oy+top+rowH*3+8}" font-size="13" text-anchor="middle" fill="var(--mute)">${f3(v)}</text>`});
+    const pts=vers.map(([v,c])=>({r:pick(P.g,v,P.m),c}));
+    const fg=pick(P.g,'FanGraphs');
+    meas.forEach((m,i)=>{
+      const y=oy+top+i*rowH+10;
+      out+=`<text x="${ox}" y="${y+4}" font-size="13.5" fill="var(--ink)">${m}</text><line x1="${x0}" x2="${x1}" y1="${y}" y2="${y}" stroke="var(--line)"/>`;
+      pts.forEach(p=>{out+=`<circle cx="${X(p.r[2+i])}" cy="${y}" r="7" fill="var(${p.c})" fill-opacity=".9"><title>${esc(p.r[1])}: ${f3(p.r[2+i])}</title></circle>`});
+      const fx=X(fg[2+i]);
+      out+=`<rect x="${fx-6}" y="${y-6}" width="12" height="12" transform="rotate(45 ${fx} ${y})" fill="none" stroke="var(--fg)" stroke-width="2.5"><title>${esc(P.fg)}: ${f3(fg[2+i])}</title></rect>`;
+      out+=`<text x="${fx}" y="${y-12}" font-size="12.5" text-anchor="middle" font-weight="600" fill="var(--fg)">${esc(P.fg)} ${f3(fg[2+i])}</text>`;
+    });
+  });
+  svg.innerHTML=out;
+}
+const heroObs=new ResizeObserver(hero);heroObs.observe(svg);
+}
+</script>
+</body>
+</html>
