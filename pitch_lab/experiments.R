@@ -19,6 +19,8 @@
 #   4. Trying to make the honest model better
 #   5. Cheating on purpose: how a pitch model can leak, and what it looks like
 #   6. Tuning: stop the trees from learning one pitcher
+#   7. Version 2 (December 2026 review): fastball so far, base-out run
+#      values, the pitcher rule everywhere, and the 2015-2019 era models
 
 
 # ---- The default recipe -------------------------------------------------------
@@ -88,6 +90,26 @@ no_location_features <- c(setdiff(feature_groups$stuff, c("vaa", "haa")),
 # No count, no batter side, no location.
 pure_stuff_features <- c(setdiff(feature_groups$stuff, c("vaa", "haa")),
                          "arm_angle", "fastball_diffs", "pitch_type")
+
+# Version 2 settings (chapter 7), shared by every v2 recipe so they can't drift:
+#   - each pitch compared with the pitcher's main fastball SO FAR this season
+#   - run values for the actual count AND base-out state
+#   - the pitcher rule: each pitcher counts for at most 7,000 pitches, and
+#     every leaf needs 2 pitchers' worth
+v2 <- function(...) {
+  experiment(
+    fastball_baseline = "so_far",
+    run_value_context = "base_out",
+    params            = tweak("default", pitcher_cap = 7000, pitchers_per_leaf = 2),
+    ...
+  )
+}
+
+# The 2015-2019 era: no arm angle (not recorded before 2020) and no spin axis
+# (not recorded in 2015-2016), so nothing that depends on them either.
+era_drop <- c("arm_angle", "spin_axis", "axis_diff")
+era_features    <- setdiff(resolve_features(all_features), era_drop)
+era_no_location <- setdiff(resolve_features(no_location_features), era_drop)
 
 
 experiments <- list(
@@ -520,5 +542,82 @@ experiments <- list(
     pitcher_folds = 20,
     features      = no_location_features,
     params        = tweak("default", max_depth = 12, pitcher_cap = 7000, pitchers_per_leaf = 2)
+  ),
+
+  # ==========================================================================
+  # CHAPTER 7. Version 2 (December 2026 review)
+  # ==========================================================================
+  # Everything decided in the December 2026 review (DECISIONS.md), in one set
+  # of recipes. The v2 settings are defined once, in v2() above.
+
+  # ---- The honest grades, 2020-2026 ----------------------------------------
+  all_seasons_20_folds_v2 = v2(
+    description   = "v2 full model (Pitching+ comparison): 2020-2026, 20 pitcher folds",
+    train_seasons = 2020:2026,
+    test_seasons  = 2020:2026,
+    pitcher_folds = 20
+  ),
+
+  all_seasons_20_folds_blind_v2 = v2(
+    description   = "v2 no-location model (Stuff+ comparison): 2020-2026, 20 pitcher folds",
+    train_seasons = 2020:2026,
+    test_seasons  = 2020:2026,
+    pitcher_folds = 20,
+    features      = no_location_features
+  ),
+
+  # ---- The 2015-2019 era: its own models, trained only on 2015-2019 --------
+  era_2015_2019_20_folds_v2 = v2(
+    description   = "v2 era model, full: 2015-2019 only, no arm angle or spin axis, 20 pitcher folds",
+    train_seasons = 2015:2019,
+    test_seasons  = 2015:2019,
+    pitcher_folds = 20,
+    features      = era_features
+  ),
+
+  era_2015_2019_20_folds_blind_v2 = v2(
+    description   = "v2 era model, no location: 2015-2019 only, no arm angle or spin axis, 20 pitcher folds",
+    train_seasons = 2015:2019,
+    test_seasons  = 2015:2019,
+    pitcher_folds = 20,
+    features      = era_no_location
+  ),
+
+  # ---- The leak tests again, with the v2 settings --------------------------
+  # Same settings as the honest v2 models; only how pitchers are kept apart
+  # changes. Cheat 1 leaves a season out (the pitcher's other seasons are in);
+  # cheat 2 trains on everything it grades.
+  leaky_chain_season_folds_v2 = v2(
+    description   = "LEAKY v2: full model, leave one season out, pitchers not separated",
+    train_seasons = 2020:2026,
+    test_seasons  = 2020:2026,
+    pitcher_folds = 1,
+    season_folds  = TRUE
+  ),
+
+  leaky_blind_season_folds_v2 = v2(
+    description   = "LEAKY v2: no-location model, leave one season out, pitchers not separated",
+    train_seasons = 2020:2026,
+    test_seasons  = 2020:2026,
+    pitcher_folds = 1,
+    season_folds  = TRUE,
+    features      = no_location_features
+  ),
+
+  all_seasons_in_sample_v2 = v2(
+    description     = "DIAGNOSTIC v2: in-sample, full model, trained on every pitcher it grades",
+    train_seasons   = 2020:2026,
+    test_seasons    = 2020:2026,
+    pitcher_folds   = 1,
+    pitcher_holdout = 0
+  ),
+
+  all_seasons_in_sample_blind_v2 = v2(
+    description     = "DIAGNOSTIC v2: in-sample, no-location model, trained on every pitcher it grades",
+    train_seasons   = 2020:2026,
+    test_seasons    = 2020:2026,
+    pitcher_folds   = 1,
+    pitcher_holdout = 0,
+    features        = no_location_features
   )
 )

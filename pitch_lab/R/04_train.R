@@ -15,7 +15,8 @@ prediction_columns <- c(
   "pitch_id", "fold", "game_year", "game_pk", "game_date", "pitcher", "player_name",
   "pitch_type", "pitch_group", "p_throws", "stand", "balls", "strikes",
   "description", "swing", "whiff", "called_strike", "in_play", "contact",
-  "xwoba", "delta_run_exp", "plate_x", "plate_x_batter", "plate_z", "plate_z_norm"
+  "xwoba", "delta_run_exp", "plate_x", "plate_x_batter", "plate_z", "plate_z_norm",
+  "base_out", "at_bat_number", "pitch_number"
 )
 
 # Hyperparameters the tuning search is allowed to change. The last two are the
@@ -55,8 +56,9 @@ run_experiment <- function(name, mode = "quick", force = FALSE) {
   n_folds  <- folds_of(config)
   season_mode <- isTRUE(config$season_folds)
 
-  train_all <- load_seasons(config$train_seasons)
-  test_data <- load_seasons(config$test_seasons)
+  train_all <- apply_data_options(load_seasons(config$train_seasons), config)
+  same_seasons <- identical(sort(config$test_seasons), sort(config$train_seasons))
+  test_data <- if (same_seasons) train_all else apply_data_options(load_seasons(config$test_seasons), config)
   if (!season_mode) test_data <- filter(test_data, is_tested_pitcher(pitcher, config))
 
   # Drop features that were never recorded in the training seasons
@@ -186,7 +188,7 @@ run_experiment <- function(name, mode = "quick", force = FALSE) {
     summarise(across(c(Gain, Cover, Frequency), mean), .by = c(component, segment, Feature))
 
   # --- 4. Pitch grade (expected run value of every test pitch)
-  run_values  <- run_value_tables(train_all)
+  run_values  <- run_value_tables(train_all, context = config$run_value_context)
   grade       <- add_xrv(predictions, config, run_values, features)
   predictions <- grade$predictions
 
@@ -369,7 +371,7 @@ foul_descriptions   <- c("foul", "foul_tip")
 
 # Average run value of a strike, ball and foul in each count, plus how the
 # run value of a ball in play rises with xwOBA. Learned from training seasons.
-run_value_tables <- function(df) {
+run_value_tables <- function(df, context = NULL) {
   by_count <- df |>
     mutate(event = case_when(
       description %in% strike_descriptions ~ "strike",
@@ -393,7 +395,45 @@ run_value_tables <- function(df) {
     left_join(count_freq, by = c("balls", "strikes")) |>
     summarise(across(starts_with("rv_"), function(x) weighted.mean(x, freq, na.rm = TRUE)))
 
-  list(by_count = by_count, neutral = neutral, xwoba_slope = coef(in_play_fit)[["xwoba"]])
+  out <- list(by_count = by_count, neutral = neutral, xwoba_slope = coef(in_play_fit)[["xwoba"]])
+  if (identical(context, "base_out")) out$by_state <- run_values_by_state(df, by_count, out$xwoba_slope)
+  out
+}
+
+# Run values for every count x base-out state (run_value_context = "base_out").
+# A cell with fewer than 30 pitches of that event uses the count's average.
+# A ball in play: delta_run_exp ~ xwOBA x state + count, so its slope can
+# differ by state (an extra-base hit with runners on is worth more).
+run_values_by_state <- function(df, by_count, slope_all) {
+  d <- df |> filter(!is.na(base_out), !is.na(delta_run_exp))
+  cells <- d |>
+    mutate(event = case_when(
+      description %in% strike_descriptions ~ "strike",
+      description %in% ball_descriptions   ~ "ball",
+      description %in% foul_descriptions   ~ "foul"
+    )) |>
+    filter(!is.na(event)) |>
+    summarise(rv = mean(delta_run_exp), n = n(), .by = c(balls, strikes, base_out, event))
+  grid <- tidyr::expand_grid(by_count |> select(balls, strikes), base_out = sort(unique(d$base_out)))
+  wide <- map(c("strike", "ball", "foul"), function(ev) {
+    cells |> filter(event == ev, n >= 30) |> select(balls, strikes, base_out, rv) |>
+      rename(!!paste0("rv_", ev) := rv)
+  }) |> reduce(full_join, by = c("balls", "strikes", "base_out"))
+  table <- grid |>
+    left_join(wide, by = c("balls", "strikes", "base_out")) |>
+    left_join(by_count |> select(balls, strikes, c_strike = rv_strike, c_ball = rv_ball, c_foul = rv_foul,
+                                 c_in_play = rv_in_play_at_0),
+              by = c("balls", "strikes")) |>
+    mutate(rv_strike = coalesce(rv_strike, c_strike), rv_ball = coalesce(rv_ball, c_ball),
+           rv_foul = coalesce(rv_foul, c_foul))
+
+  ip <- d |> filter(in_play == 1, !is.na(xwoba))
+  fit <- lm(delta_run_exp ~ xwoba * base_out + factor(paste(balls, strikes)), data = ip)
+  at0 <- predict(fit, newdata = table |> mutate(xwoba = 0))
+  at1 <- predict(fit, newdata = table |> mutate(xwoba = 1))
+  table |>
+    mutate(rv_in_play_at_0 = coalesce(at0, c_in_play), rv_xwoba_slope = coalesce(at1 - at0, slope_all)) |>
+    select(balls, strikes, base_out, rv_strike, rv_ball, rv_foul, rv_in_play_at_0, rv_xwoba_slope)
 }
 
 add_xrv <- function(predictions, config, run_values, features) {
@@ -415,7 +455,16 @@ add_xrv <- function(predictions, config, run_values, features) {
 # Add the run value of a strike, ball, foul and ball in play to every pitch:
 # for its actual count, or the count-neutral averages
 attach_run_values <- function(predictions, run_values, uses_counts) {
-  if (uses_counts) {
+  if (uses_counts && !is.null(run_values$by_state) && "base_out" %in% names(predictions)) {
+    # base-out values; pitches with no recorded state use the count's values
+    with_state <- left_join(predictions, run_values$by_state, by = c("balls", "strikes", "base_out"))
+    by_count <- left_join(predictions |> select(balls, strikes), run_values$by_count, by = c("balls", "strikes"))
+    for (col in c("rv_strike", "rv_ball", "rv_foul", "rv_in_play_at_0")) {
+      with_state[[col]] <- coalesce(with_state[[col]], by_count[[col]])
+    }
+    with_state$rv_xwoba_slope <- coalesce(with_state$rv_xwoba_slope, run_values$xwoba_slope)
+    with_state
+  } else if (uses_counts) {
     left_join(predictions, run_values$by_count, by = c("balls", "strikes"))
   } else {
     bind_cols(predictions, run_values$neutral[rep(1, nrow(predictions)), ])
@@ -431,7 +480,8 @@ xrv_value <- function(df, xwoba_slope) {
   rv_in_play <- if ("pred_contact_rv" %in% names(df)) {
     df$pred_contact_rv
   } else {
-    df$rv_in_play_at_0 + xwoba_slope * df$pred_xwoba
+    slope <- if ("rv_xwoba_slope" %in% names(df)) df$rv_xwoba_slope else xwoba_slope
+    df$rv_in_play_at_0 + slope * df$pred_xwoba
   }
   df$pred_swing * (df$pred_whiff * df$rv_strike +
                    (1 - df$pred_whiff) * (df$pred_in_play * rv_in_play +

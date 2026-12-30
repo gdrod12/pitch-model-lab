@@ -21,6 +21,10 @@ lab <- list(
   # Where the HTML reports are written (build_reports(), build_dashboard())
   reports_folder = "reports",
 
+  # The extra downloads (data_download/download_extra.R): base-out states,
+  # game logs, rosters, schedule, transactions
+  extra_root = "../data_download",
+
   n_threads = max(1L, parallel::detectCores() - 1L),
 
   # The two speeds. Changing a mode's settings counts as a new configuration,

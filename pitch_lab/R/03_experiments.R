@@ -66,6 +66,17 @@ check_experiment <- function(name, config = get_experiment(name)) {
     complain("grade_run_values must be one of: ",
              paste(grade_run_value_options, collapse = ", "))
   }
+  if (!is.null(config$fastball_baseline) && !config$fastball_baseline %in% fastball_baseline_options) {
+    complain("fastball_baseline must be one of: ", paste(fastball_baseline_options, collapse = ", "))
+  }
+  if (!is.null(config$run_value_context) && !config$run_value_context %in% run_value_context_options) {
+    complain("run_value_context must be one of: ", paste(run_value_context_options, collapse = ", "))
+  }
+  if (identical(config$run_value_context, "base_out") &&
+      !dir.exists(file.path(lab$extra_root, "statcast_extra"))) {
+    complain("run_value_context = \"base_out\" needs the extra Statcast download in ",
+             file.path(lab$extra_root, "statcast_extra"), " (data_download/download_extra.R)")
+  }
   unknown_tests <- setdiff(config$tests, names(test_registry))
   if (length(unknown_tests) > 0) {
     complain("unknown test(s): ", paste(unknown_tests, collapse = ", "),

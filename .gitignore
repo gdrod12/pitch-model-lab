@@ -8,10 +8,14 @@
 # ---- Data: Statcast is MLB's, and far too big for GitHub -------------------
 pitch_lab/data/*.rds
 data_download/statcast_days/
+data_download/statcast_extra/
+data_download/mlb/
 data_download/*.rds
 
 # ---- FanGraphs / PitchingBot: their data, kept on this computer only --------
 pitch_lab/extra_data/fangraphs_data.csv
+# the forecasting tables are built from Statcast and MLB data
+pitch_lab/extra_data/forecast/
 # the leaderboard page embeds every pitcher's FanGraphs and PitchingBot grades
 pitch_lab/reports/pitcher_leaderboard.html
 

@@ -263,6 +263,10 @@ random_candidate <- function() {
 
 grade_run_value_options <- c("auto", "actual_count", "neutral")
 
+# Opt-in data options (leave out for the original behaviour; see R/02_data.R)
+fastball_baseline_options <- c("whole_season", "so_far")
+run_value_context_options <- c("count", "base_out")
+
 
 # ---- See features at a glance -------------------------------------------------------------------
 
@@ -351,6 +355,12 @@ show_options <- function() {
 
   heading("grade_run_values")
   cat("  ", paste(grade_run_value_options, collapse = ", "), "\n", sep = "")
+
+  heading("fastball_baseline (leave out = whole_season)")
+  cat("  ", paste(fastball_baseline_options, collapse = ", "), "\n", sep = "")
+
+  heading("run_value_context (leave out = count)")
+  cat("  ", paste(run_value_context_options, collapse = ", "), "\n", sep = "")
 
   heading("tests")
   for (t in names(test_registry)) {

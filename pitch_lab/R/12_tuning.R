@@ -83,7 +83,7 @@ leaf_check <- function(x, mode = "quick", component = "whiff", fold = 1,
   features <- info$features_used
 
   # The pitches this fold's model trained on
-  train <- load_seasons(config$train_seasons)
+  train <- apply_data_options(load_seasons(config$train_seasons), config)
   train <- if (isTRUE(config$season_folds)) {
     filter(train, coalesce(match(game_year, config$test_seasons), 0L) != fold)
   } else if (folds_of(config) > 1) {

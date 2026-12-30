@@ -197,10 +197,16 @@ R/                         the lab's machinery (you rarely need to open these)
   06_results.R             status screen, leaderboards, compare_runs()
   07_plots.R               plots
   08_dashboard.R           build_reports() and build_dashboard()
-  09_ratings.R             rating_breakdown(): every piece of a pitcher's grade
+  09_ratings.R             rating_breakdown(): every piece of a pitcher's grade;
+                           pitcher_check(): one pitcher, honest vs. leaky versions
   10_shap.R                SHAP values: why each model predicts what it does
   11_pitcher_leaderboard.R build_pitcher_leaderboard() (page layout in R/templates/)
   12_tuning.R              tuning results, heat maps, and the leaf check
+  13_outings.R             forecasting: park factors, lineups, one row per outing
+  14_forecast_inputs.R     what was known before each outing (and each game day)
+  15_forecast_models.R     next-outing forecasts, percentiles, ceilings, scoreboard
+  16_usage.R               every rostered pitcher, every game day; leverage index
+  17_usage_models.R        who pitches today, how much, and how many runs
 
 data/                      Statcast season files
 extra_data/                FanGraphs export, and data files the reports write
@@ -238,6 +244,8 @@ my_idea = experiment(
 | `structure` | `single`, `by_pitch_group`, `by_pitcher_hand` |
 | `params`, `tuning` | XGBoost settings, and optional random search |
 | `grade_run_values` | `auto`, `actual_count` or `neutral` run values in the grade |
+| `fastball_baseline` | `so_far`: compare each pitch with his main fastball so far that season (leave out for the whole season) |
+| `run_value_context` | `base_out`: run values for the real count and base-out state (leave out for count only) |
 | `tests` | Which tests to run on the finished model |
 
 Each recipe gets a fingerprint. Editing one makes a new run and keeps the old one (marked "old"). Changing only `description` or `tests` doesn't retrain. To add a new choice (a feature group, a preset, a component), add one entry to the matching list in `R/01_options.R`.

@@ -1661,3 +1661,28 @@ map(seq_len(nrow(our_models)), function(i) {
 - **Quick vs. full.** In quick mode each model trains on at most
   `r format(lab$modes$quick$max_train_rows, big.mark = ",", scientific = FALSE)` pitches. A full-mode run should be
   somewhat sharper.
+
+
+# 9. What we can and can't say
+
+<!--
+  PLACEHOLDER. Gavin is writing the final version of this report in his own
+  words (DECISIONS.md, the most important rule). The lines below only record
+  the conclusions agreed in the December 2026 review so they don't get lost;
+  replace them with your own writing.
+-->
+
+::: {.answer}
+
+**Agreed conclusions (placeholder, to be rewritten in Gavin's words):**
+
+- **Stuff+ and Pitching+:** their profile across the leak tests looks like our IN-SAMPLE
+  versions. Wording agreed: *probably cheating, but we can't know for sure* (we can't see how
+  they're built; a model can look in-sample for other reasons).
+- **PitchingBot:** state both results. botOvr looks honest (luck bump -.033 in the December
+  2026 review's numbers; it ties the honest model). botStf does show a luck bump (+.038).
+- **Tyler Rogers:** check `pitcher_check("Tyler Rogers", location = TRUE)` (his Pitching+ vs.
+  the honest grade vs. the cheating models) and include the example only if it holds.
+- Re-check every number above against the v2 runs (chapter 7 of experiments.R) before writing.
+
+:::

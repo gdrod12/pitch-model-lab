@@ -130,3 +130,109 @@ sample_at_most <- function(df, n) {
   if (nrow(df) <= n) return(df)
   slice_sample(df, n = n)
 }
+
+
+# ---- Data options (switched on per experiment; absent = the original behaviour) ----
+#
+#   fastball_baseline = "so_far"     each pitch is compared with the pitcher's main
+#                                    fastball SO FAR this season (through the day
+#                                    before), not his whole-season average. First
+#                                    outings of a season fall back to last season's
+#                                    main fastball; a debut with no fastball yet has
+#                                    blank differences.
+#   run_value_context = "base_out"   the run values that turn the five predictions
+#                                    into runs use the real base-out state (24
+#                                    states: outs x runners), not an average over
+#                                    situations. Adds a base_out column here.
+
+apply_data_options <- function(df, config) {
+  if (identical(config$fastball_baseline, "so_far")) df <- fastball_diffs_so_far(df)
+  if (identical(config$run_value_context, "base_out")) df <- add_base_out(df)
+  df
+}
+
+# Main-fastball averages from a set of fastballs: sums, so they can be added up
+fastball_sums <- function(fb, by) {
+  fb |> summarise(
+    n = n(),
+    v = sum(release_speed, na.rm = TRUE), nv = sum(!is.na(release_speed)),
+    h = sum(hb, na.rm = TRUE), nh = sum(!is.na(hb)),
+    i = sum(ivb, na.rm = TRUE), ni = sum(!is.na(ivb)),
+    s = sum(sin(spin_axis * pi / 180), na.rm = TRUE), co = sum(cos(spin_axis * pi / 180), na.rm = TRUE),
+    na = sum(!is.na(spin_axis)),
+    .by = all_of(by))
+}
+fastball_means <- function(x) {
+  x |> mutate(fb_velo = if_else(nv > 0, v / nv, NA_real_), fb_hb = if_else(nh > 0, h / nh, NA_real_),
+              fb_ivb = if_else(ni > 0, i / ni, NA_real_),
+              fb_axis = if_else(na > 0, (atan2(s, co) * 180 / pi) %% 360, NA_real_))
+}
+
+fastball_diffs_so_far <- function(df) {
+  is_fb <- df$pitch_group == "fastball"
+  daily <- fastball_sums(df[is_fb, ], c("pitcher", "game_year", "game_date", "pitch_type")) |>
+    arrange(pitcher, game_year, pitch_type, game_date) |>
+    mutate(across(c(n, v, nv, h, nh, i, ni, s, co, na), cumsum), .by = c(pitcher, game_year, pitch_type)) |>
+    rename(fb_date = game_date)
+
+  # For every day he pitched: each fastball type's running totals through the day before
+  days <- df |> distinct(pitcher, game_year, game_date)
+  types <- daily |> distinct(pitcher, game_year, pitch_type)
+  so_far <- days |>
+    inner_join(types, by = c("pitcher", "game_year"), relationship = "many-to-many") |>
+    inner_join(daily, by = join_by(pitcher, game_year, pitch_type, closest(game_date > fb_date))) |>
+    slice_max(n, n = 1, by = c(pitcher, game_year, game_date), with_ties = FALSE) |>
+    fastball_means() |>
+    select(pitcher, game_year, game_date, fb_velo, fb_hb, fb_ivb, fb_axis)
+
+  # Fallback for a season's first outing(s): last season's main fastball
+  last <- map(unique(df$game_year), function(y) {
+    prev <- season_path(y - 1)
+    if (!file.exists(prev)) return(NULL)
+    readRDS(prev) |> filter(pitch_group == "fastball") |>
+      fastball_sums(c("pitcher", "game_year", "pitch_type")) |>
+      slice_max(n, n = 1, by = c(pitcher, game_year), with_ties = FALSE) |>
+      fastball_means() |>
+      transmute(pitcher, game_year = game_year + 1L, ls_velo = fb_velo, ls_hb = fb_hb,
+                ls_ivb = fb_ivb, ls_axis = fb_axis)
+  }) |> bind_rows()
+
+  out <- df |>
+    select(-any_of(c("velo_diff", "hb_diff", "ivb_diff", "axis_diff"))) |>
+    left_join(so_far, by = c("pitcher", "game_year", "game_date"))
+  if (nrow(last) > 0) {
+    out <- out |>
+      left_join(last, by = c("pitcher", "game_year")) |>
+      mutate(fb_velo = coalesce(fb_velo, ls_velo), fb_hb = coalesce(fb_hb, ls_hb),
+             fb_ivb = coalesce(fb_ivb, ls_ivb), fb_axis = coalesce(fb_axis, ls_axis)) |>
+      select(-ls_velo, -ls_hb, -ls_ivb, -ls_axis)
+  }
+  out |>
+    mutate(velo_diff = release_speed - fb_velo, hb_diff = hb - fb_hb, ivb_diff = ivb - fb_ivb,
+           axis_diff = ((spin_axis - fb_axis + 180) %% 360) - 180) |>
+    select(-fb_velo, -fb_hb, -fb_ivb, -fb_axis)
+}
+
+# The base-out state of every pitch, from the extra Statcast columns
+# (data_download/statcast_extra). "1_x2x" = 1 out, runner on second.
+add_base_out <- function(df) {
+  states <- map(unique(df$game_year), function(y) {
+    folder <- file.path(lab$extra_root, "statcast_extra", y)
+    if (!dir.exists(folder)) {
+      message("  no base-out data for ", y, " (run download_statcast_extra(", y, ")); count-only run values there")
+      return(NULL)
+    }
+    files <- list.files(folder, pattern = "^[0-9-]+\\.rds$", full.names = TRUE)
+    bind_rows(map(files, readRDS)) |>
+      distinct(game_pk, at_bat_number, pitch_number, .keep_all = TRUE) |>
+      transmute(game_pk, at_bat_number, pitch_number,
+                base_out = paste0(outs_when_up, "_",
+                                  if_else(is.na(on_1b), "x", "1"),
+                                  if_else(is.na(on_2b), "x", "2"),
+                                  if_else(is.na(on_3b), "x", "3")))
+  }) |> bind_rows()
+  if (nrow(states) == 0) return(mutate(df, base_out = NA_character_))
+  df |>
+    select(-any_of("base_out")) |>
+    left_join(states, by = c("game_pk", "at_bat_number", "pitch_number"))
+}

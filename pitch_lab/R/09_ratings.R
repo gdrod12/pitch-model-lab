@@ -195,3 +195,76 @@ rating_breakdown <- function(x, mode = "quick", by = "pitcher", min_pitches = 30
            starts_with("xwoba"), x_xwoba, actual_xwoba) |>
     arrange(game_year, desc(if (compare_to == "all") grade_vs_all else grade_vs_type))
 }
+
+
+# ---- One pitcher, every version of a model (the "Tyler Rogers check") -------------
+# A pitcher nobody else throws like (Tyler Rogers' submarine delivery) is where a
+# leak shows up most: a model that saw him can learn HIS results, an honest one
+# can only compare him with pitchers who throw like him. This puts his grade from
+# each version side by side, season by season, with what actually happened and,
+# if the FanGraphs file is there, Stuff+ / Pitching+ / PitchingBot.
+#
+#   pitcher_check("Tyler Rogers")
+#   pitcher_check("Tyler Rogers", location = TRUE)     # the full-model versions
+#
+# Grades are vs all pitches (100 = average pitch that season, 10 = one SD),
+# among pitchers with at least min_pitches that season. Runs from the full-mode
+# run if it's finished, otherwise quick.
+
+pitcher_check <- function(name, location = FALSE, min_pitches = 300,
+                          versions = NULL,
+                          fangraphs_file = file.path(lab$extra_folder, "fangraphs_data.csv")) {
+  if (is.null(versions)) {
+    versions <- if (location) {
+      c(honest = "all_seasons_20_folds_v2", leaky = "leaky_chain_season_folds_v2",
+        in_sample = "all_seasons_in_sample_v2")
+    } else {
+      c(honest = "all_seasons_20_folds_blind_v2", leaky = "leaky_blind_season_folds_v2",
+        in_sample = "all_seasons_in_sample_blind_v2")
+    }
+  }
+  pick <- function(experiment_name) {
+    for (mode in c("full", "quick")) {
+      id <- run_id_for(experiment_name, mode)
+      if (run_is_complete(id)) return(id)
+    }
+    NA_character_
+  }
+  ids <- map_chr(versions, pick)
+  if (all(is.na(ids))) stop("None of these has been run yet: ", paste(versions, collapse = ", "), call. = FALSE)
+  if (any(is.na(ids))) message("Not run yet (left out): ", paste(versions[is.na(ids)], collapse = ", "))
+  ids <- ids[!is.na(ids)]
+
+  out <- NULL
+  for (v in names(ids)) {
+    r <- player_ratings(ids[[v]], min_pitches = min_pitches)
+    who <- r |> filter(str_detect(str_to_lower(player_name), fixed(str_to_lower(name))) |
+                         str_detect(str_to_lower(player_name),
+                                    fixed(str_to_lower(paste(rev(str_split_1(name, " ")), collapse = ", ")))))
+    if (n_distinct(who$pitcher) > 1) {
+      stop("'", name, "' matches more than one pitcher: ",
+           paste(unique(who$player_name), collapse = "; "), ". Be more specific.", call. = FALSE)
+    }
+    if (nrow(who) == 0) next
+    piece <- who |> transmute(game_year, pitcher, player_name, pitches, runs_saved = runs_saved_vs_all,
+                              "{v}" := grade_vs_all)
+    out <- if (is.null(out)) piece else full_join(out, select(piece, game_year, pitcher, all_of(v)),
+                                                  by = c("game_year", "pitcher"))
+  }
+  if (is.null(out)) stop("No pitcher matching '", name, "' with ", min_pitches, "+ pitches.", call. = FALSE)
+
+  if (file.exists(fangraphs_file)) {
+    fg <- read_csv(fangraphs_file, show_col_types = FALSE, name_repair = "unique_quiet")
+    first_named <- function(df, nm) {
+      hit <- names(df)[names(df) == nm | startsWith(names(df), paste0(nm, "..."))]
+      if (length(hit) == 0) NA else df[[hit[1]]]
+    }
+    fg <- tibble(pitcher = fg$MLBAMID, game_year = first_named(fg, "Season"),
+                 era_minus = first_named(fg, "ERA-"),
+                 stuff_plus = first_named(fg, "Stuff+"), pitching_plus = first_named(fg, "Pitching+"),
+                 bot_stf = first_named(fg, "botStf"), bot_ovr = first_named(fg, "botOvr")) |>
+      distinct(pitcher, game_year, .keep_all = TRUE)
+    out <- left_join(out, fg, by = c("pitcher", "game_year"))
+  }
+  out |> arrange(game_year)
+}

@@ -1,0 +1,257 @@
+# Decisions log
+
+Every choice in the project, reviewed with Gavin one section at a time
+(December 30, 2026). "Approved" means it stays as is; "Change" means it's on
+the to-do list below.
+
+## ⚠️ MOST IMPORTANT
+
+**Gavin writes the final report in his own words.** Anything Claude drafts
+(the current `reports/stuff_plus_leak_report.html`, write-ups, summaries) is
+scaffolding: numbers, structure and notes for Gavin to work from, never the
+final text. Don't publish or present a Claude-written draft as the report.
+
+---
+
+## To do (from the review)
+
+1. **Fastball comparisons use "season so far"**, not the whole season (the
+   whole-season average lets a June grade know about his September fastball).
+2. **Grades for 2015-2019** with separate older-era models: trained on those
+   years only, without arm angle (missing before 2020) or spin axis (missing
+   2015-16). TrackMan era (2015-19) vs. Hawk-Eye (2020+) kept apart.
+3. **Run values use the actual base-out state** (a pitch in a bases-loaded
+   spot counts for its real situation), not an average over situations.
+   Needs base/out columns: the new Statcast downloads have them for
+   2017-2026; 2015-2016 need the extra download too.
+4. **Production = 20 pitcher-group models**, not one frozen model. Each
+   pitcher is always graded by the model that never saw him (new pitchers
+   fall into a group automatically). Any season can be graded, including
+   training seasons. **Retrain weekly** during the season.
+5. **The pitcher rule everywhere** (cap 7,000 pitches per pitcher; every
+   tree leaf needs 2 pitchers' worth), in the 20-fold grades and production.
+6. **Leaderboards open to everyone by default** (Min pitches starts at 0);
+   Gavin filters himself.
+7. **Report wording:** Stuff+ and Pitching+ are "probably" grading pitches
+   they learned from, "but we can't know for sure."
+8. **PitchingBot framing:** botOvr looks honest (luck bump -.033, ties the
+   honest model); botStf does show a luck bump (+.038). State both.
+9. **Tyler Rogers:** check it against the data (his Pitching+ vs. his honest
+   grade vs. the cheating models), then include it if it holds.
+10. **Re-run the leak tests after retraining** and update the numbers.
+
+11. **License: all rights reserved.** The package (and lab) are public to
+    read, but nobody may use, copy or modify them without Gavin's permission.
+    (Copies taken while the package was MIT-licensed keep that license; the
+    change applies from now on.)
+12. **Package email:** gadarod12@gmail.com (public in the package file).
+13. **Models aren't shared.** No model download for others.
+14. **Team rows clickable** in the leaderboard (every pitch a staff threw).
+15. **Forecast test seasons start in 2019** (once 2015-2019 grades exist):
+    2019 predicted from 2015-2018, and so on through 2026.
+16. **Park factor: the (wOBA - xwOBA) gap is the main one.** Same hitters at
+    home and away controls for who they are; the gap controls for how hard
+    they hit it (an Arenado type doesn't inflate Coors).
+17. **ERA- uses the gap park factor too**, converted from wOBA points to runs.
+18. **Ridge dropped** from the forecast models.
+19. **Full forecast distributions:** quantiles at the 1st, 10th, 20th, ...,
+    90th and 99th percentiles, each checked (about 10% of outcomes below the
+    10th, and so on), instead of one 80% range.
+20. **Leverage by average leverage index (LI)** instead of 'late & close' /
+    'save spot': LI for every game state (inning, half, outs, bases, score)
+    built from the win-probability swings in our own Statcast data; each
+    reliever's average entry LI this season and last.
+21. **Usage scaling stays**, applied as the final step.
+22. **Expected run value uses the XGBoost run value forecast** (not the time
+    series). Needs forecast inputs for every pitcher-day, not just days he
+    pitched.
+23. **Keep both starter innings forecasts** (outing model and usage model)
+    and compare them.
+
+Items 1-5 all mean retraining the pitch models: do them together, once.
+Then everything downstream (pitch table, leak tests, outings, forecasts,
+usage) gets rebuilt on the new grades.
+
+---
+
+## Approved as is
+
+### 1. Data and the pitch model
+- Regular season only; bunts, pitchouts and untracked pitches dropped.
+- Lefties mirrored so one model covers both arms.
+- Five-model chain: swing, called strike, whiff, in play, xwOBA on contact.
+- Run values learned from the training data (strike/ball/foul by count;
+  in-play value from xwOBA). Outs are included (a 2-strike strike is the
+  strikeout; weak contact is an out).
+- Balls in play graded on xwOBA, not on whether they fell for hits.
+- Statcast pitch labels used as they are; FanGraphs grouping only for display.
+
+### 2. The two grades
+- Stuff: velocity, vertical/horizontal break, spin rate, spin axis, spin per
+  mph, release height/side, extension, arm angle, differences from his main
+  fastball, pitch type, count, batter side, same-hand matchup.
+- Stuff leaves out approach angles (they mostly reveal location).
+- Pitching: Stuff plus approach angles and location.
+- Location relative to the zone (inches from the edge, inside/outside half,
+  height scaled to the batter's zone).
+- Count and handedness are inputs; who's batting is not.
+- Fastball differences are from his main fastball (most-thrown FF/SI/FC).
+
+### 3. Keeping it honest
+- 20 fixed pitcher groups; a pitcher's whole career sits in one group.
+- Early stopping on 15% of the training pitchers.
+- XGBoost: learning rate 0.05, depth 6, 80% rows / 80% inputs per tree.
+- The forecasting tests accept a small time leak (grades for a season come
+  from models that saw other pitchers' later seasons); noted in write-ups.
+
+### 4. The grade scale and leaderboards
+- 100 + 10 x SDs above average, vs. pitchers with 200+ pitches that season.
+- Short windows use the full-season yardstick.
+- Pitch-type grades vs. the same type (50+ pitches), FanGraphs grouping.
+- Single-pitch grades: 100 = average pitch of that type that season.
+- Mix-adjusted grade kept alongside the main grade.
+
+### 5. The Stuff+ leak investigation
+- Main yardstick: next-season ERA- (honest Stuff .319, Stuff+ .383, my
+  cheating model .385).
+- Cheat 1 = season folds; Cheat 2 = fully in-sample.
+- The luck test is the second pillar.
+- Report public in the lab repo (summary numbers only), to be rewritten in
+  Gavin's words.
+
+### 6. The package
+- Data home outside the repo (~700 MB); the pitch table is one R file per
+  season (no database).
+- Daily update at 8:17 AM via a macOS scheduled job (runs on wake).
+- plot_rolling(): grades 60-140, March 20 - October 5, orange = Stuff,
+  blue = Pitching.
+
+### 7. The outing forecasts
+- Skill = share of the league-average guess's squared error removed;
+  weights: batters faced (rates, grades), innings (ERA-), equal (innings,
+  runs saved).
+- Inputs: this-season blocks (1-7, 8-30, 31-60, 61-100, 101+ days), last
+  season (whole and 60-day chunks), 2 seasons ago, 3+ seasons ago, velo
+  change, workload, game-day facts; blanks stay blank.
+- Lineup: batters' xwOBA to date pulled toward last season by 200 PAs;
+  opponent team xwOBA to date. **Steamer to add when available.**
+- Time series: drifting level per pitcher, settings picked on training
+  seasons; grades/rates share one level across roles, innings/runs saved
+  one per role.
+- Ceilings (whole season incl./excl., raw/fitted) and the future bar.
+
+### 8. The usage model
+- Forecasts for every pitcher on the day's active roster plus the announced
+  starter; off-roster appearances (~0.5% of innings) left out.
+- Announced starter = whoever actually started (no scratches modeled).
+- Inputs: fatigue, usage, role/leverage, team context, run value forecast.
+
+---
+
+## Build notes: choices made while building the 23 changes (for Gavin to approve)
+
+Gavin said "do everything in order" while away, so these small choices were
+made during the build instead of being asked one by one. Each is easy to
+change. Nothing here has been approved yet.
+
+### Pitch models (changes 1-3, 5)
+- **New behaviour is opt-in per experiment** (`fastball_baseline = "so_far"`,
+  `run_value_context = "base_out"`), so every old run keeps its fingerprint
+  and stays on disk. All v2 recipes share one helper, `v2()`, in experiments.R
+  (new chapter 7).
+- **v2 settings = lab defaults + the pitcher rule (cap 7,000, 2 per leaf).**
+  Depth stays 6 (depth 8/10/12 scored within .005).
+- **"Main fastball so far"** = his most-thrown fastball type through the day
+  before (velo, movement and spin axis averaged over those pitches). First
+  outing of a season: last season's main fastball. Debut with no fastball
+  yet: blank (about 1.3% of 2024 pitches).
+- **Base-out run values:** strike/ball/foul values for each count x 24
+  states; a cell with fewer than 30 pitches uses the count's value. Ball in
+  play: delta_run_exp ~ xwOBA x state + count, so the xwOBA slope differs by
+  state. A pitch with no recorded state falls back to count-only values.
+  In a 2023-24 test, pitcher-season grades correlated .93 with the old way.
+- **Era models (2015-2019)** drop arm_angle, spin_axis and axis_diff, and
+  nothing else (spin rate exists back to 2015).
+- **v2 leak tests use the same v2 settings** as the honest models, so only
+  the leak differs: leave-one-season-out (full and no-location) and
+  in-sample (full and no-location). The direct-run-value and pure-stuff
+  leak versions weren't re-made.
+
+### Leak write-up (changes 7-10)
+- `pitcher_check("Tyler Rogers")` (R/09_ratings.R): his grade from the honest,
+  leave-a-season-out and in-sample v2 models side by side, season by season,
+  with runs saved and (if the local FanGraphs file is there) ERA-, Stuff+,
+  Pitching+, botStf, botOvr. `location = TRUE` for the full-model versions.
+- The report draft got a section 9 **placeholder** listing the agreed
+  conclusions, for Gavin to rewrite in his own words. No other report text
+  was changed.
+- The lab's own pitcher leaderboard keeps its 200-pitch minimum (there the
+  100 scale is computed over the pitchers shown); "Min pitches starts at 0"
+  was done in the package leaderboard.
+
+### Package (changes 4-6, 11-14)
+- **Version 0.2.0.** LICENSE and LICENSE.md both say all rights reserved;
+  they say 0.1.0 and the commits up to "Add plot_rolling()" keep MIT.
+- **20 pitcher-group models per era** ("modern" 2020 on, "early" 2015-19),
+  saved as `models/<era>_<date>/` with 200 files. Pitcher groups use the
+  lab's formula. Early stopping uses 15% of the training pitchers, as before.
+- **Old model sets are removed automatically, keeping the newest 2 per era**
+  (`keep = 2`). About 0.75 GB per set, so weekly retrains would otherwise
+  fill the disk.
+- **Weekly retrain:** `retrain_models()` trains modern-era models on every
+  season through today, then **re-grades this season only** (earlier
+  seasons keep their grades). Default schedule: Mondays 1:23 am. It runs only
+  between opening day and Oct 11; otherwise it does nothing.
+- `grade_season()` can grade any season. It won't replace the lab's imported
+  grades unless `overwrite = TRUE`.
+- `import_lab_history()` now picks the newest full-mode v2 runs by itself
+  (era runs for 2015-2019).
+- **Team rows:** a team row opens every pitch its staff threw (adds a
+  "Pitcher" column). Pitch files gained a team field, so they rebuild once.
+- Training can read season files from several folders (your data home,
+  then the lab's data/), and joins outs and runners from the lab's extra
+  download for older files.
+- README: mechanics updated. The results paragraph is flagged as v1 numbers
+  to re-check and rewrite.
+
+### Forecasts (changes 15-19)
+- **Park factors for the first seasons:** 2015's parks are neutral (no
+  earlier data), 2016 uses 2015 only, 2017 uses 2015-16. Tests start in 2019,
+  which has a full 3-season window.
+- **ERA- park factor:** pf_era = 1 + (pf_gap / wOBA scale) / league runs per
+  PA, all from the same 3-season window. wOBA scale = league OBP / league
+  wOBA. Check: Coors 1.23 (the old runs ratio said 1.26), Busch 0.91.
+- **"Gap is the main one" = the only park input to the models.** pf_woba and
+  pf_runs stay in the tables for reference but aren't model inputs any more.
+- **Percentile check for stepped outcomes:** innings come in thirds, so an
+  outcome within half a step of a percentile counts half below. Even so,
+  relief innings can't line up in the middle: about half of relief outings
+  are exactly 1 inning, so the 30th-70th percentiles all land on 1.0 and the
+  check reads ~45-60% for all of them. That's the outcome, not the model.
+  Other targets were within 1-5 points in the test (2025-26).
+- Old forecast results (trained from 2020) must be moved aside before the
+  rerun, so they don't mix with the new ones. That's in the run list.
+
+### Usage (changes 20-23)
+- **Leverage index:** a state = inning (9 = 9th+), top/bottom, batting
+  margin (capped at ±5), outs, runners. LI = average |win-probability swing|
+  over a plate appearance in that state ÷ the average over all of them.
+  Sparse states are pulled toward the coarser state (inning, half, margin)
+  by 50 PAs. Each season's table comes from the 3 seasons before.
+- **Relievers' leverage inputs:** average entry LI, and share of entries at
+  LI 1.5 or higher, for this season so far and for last season. They replace
+  late & close and save spot.
+- **The full model for every pitcher-day:** the same inputs as the outing
+  model, as of that morning (`build_day_inputs()`), using only earlier
+  dates. The lineup he'll face isn't known, so it's filled with the
+  opponent's team xwOBA to date. Forecasts are made for every season with
+  earlier outings to learn from, not just the test seasons, so the usage
+  model can learn from them.
+- **That forecast is also the "quality" input** to the chance-he-pitches
+  model, replacing the time-series forecast there too.
+- **Scaling last:** after chance, innings, batters and run value are all
+  predicted, relievers are scaled to the team's bullpen target. Innings,
+  batters and run value are kept both raw and scaled, and both are scored.
+- **Starter innings, both ways:** the scoreboard compares the usage model's
+  and the full outing model's innings forecasts on the same starts.
+- Usage seasons stay 2020-2026 (rosters start in 2020).
