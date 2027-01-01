@@ -9,6 +9,10 @@
 #   innings if he pitches one model for starters and relievers together
 #   batters if he pitches same, for the run value below
 #   expected innings      chance x innings if he pitches
+#   expected runs prevented  expected innings x his runs prevented per
+#                         inning forecast (real runs; the main one). Also
+#                         kept: Statcast run value, chance x batters x his
+#                         run value per batter forecast
 #   expected run value    chance x batters if he pitches x his run value
 #                         forecast per batter: the full XGBoost model from
 #                         15_forecast_models.R, run for every pitcher-day
@@ -26,7 +30,9 @@
 # seasons before it.
 #
 #   run_day_forecasts()   the full model's run value (and starters' innings)
-#                         forecast for every pitcher-day; needs
+#                         forecast for every pitcher-day, neutral to the
+#                         opponent (the main one) and with the opponent's
+#                         lineup strength (side by side); needs
 #                         build_day_inputs() from 14
 #   run_usage_models()    fits and saves the predictions
 #   usage_scoreboard()    scores, starters and relievers separately, plus a
@@ -77,8 +83,15 @@ run_day_forecasts <- function() {
       test <- days[days$role == r & days$season == s, ]
       if (nrow(test) == 0) next
       rs_m <- xgb_fit(train, inputs, "y_rs_per_bf", "w_bf")
+      opp_inputs <- with_opponent(names(x))
+      rs_opp <- xgb_fit(train, opp_inputs, "y_rs_per_bf", "w_bf")
+      rp_m <- xgb_fit(train, inputs, "y_rp_per9", "w_ip")
+      rp_opp <- xgb_fit(train, opp_inputs, "y_rp_per9", "w_ip")
       piece <- test |> select(season, pitcher, game_pk) |>
-        mutate(rs_forecast = xgb_predict(rs_m, test, inputs))
+        mutate(rp9_forecast = xgb_predict(rp_m, test, inputs),            # runs prevented per 9: the main one
+               rp9_forecast_opp = xgb_predict(rp_opp, test, opp_inputs),  # ... with the opponent's lineup
+               rs_forecast = xgb_predict(rs_m, test, inputs),             # Statcast run value per batter
+               rs_forecast_opp = xgb_predict(rs_opp, test, opp_inputs))
       if (r == "start") {
         ip_m <- xgb_fit(train, inputs, "y_innings")
         piece$ip_forecast_outing_model <- pmax(0, xgb_predict(ip_m, test, inputs))
@@ -110,8 +123,14 @@ usage_predict <- function(fit, df) {
 run_usage_models <- function() {
   fc_file <- forecast_file(file.path("usage", "day_forecasts.rds"))
   if (!file.exists(fc_file)) stop("Run build_day_inputs() and run_day_forecasts() first.", call. = FALSE)
+  if (!"rp9_forecast" %in% names(readRDS(fc_file))) {
+    stop("day_forecasts.rds is from before runs prevented. Move it aside and rerun run_day_forecasts().", call. = FALSE)
+  }
+  real_runs <- readRDS(forecast_file("outings.rds")) |> select(pitcher, game_pk, runs_prevented, runs)
   d <- readRDS(forecast_file("pitcher_days.rds")) |> filter(in_prediction_set) |>
-    left_join(readRDS(fc_file) |> select(-season), by = c("pitcher", "game_pk"))
+    left_join(readRDS(fc_file) |> select(-season), by = c("pitcher", "game_pk")) |>
+    left_join(real_runs, by = c("pitcher", "game_pk")) |>
+    mutate(runs_prevented = coalesce(runs_prevented, 0), runs = coalesce(runs, 0L))
   file <- forecast_file(file.path("usage", "predictions.rds"))
   dir.create(dirname(file), recursive = TRUE, showWarnings = FALSE)
   done <- if (file.exists(file)) readRDS(file) else tibble()
@@ -137,14 +156,22 @@ run_usage_models <- function() {
 
     # 3. Expected innings, batters and run value: chance x amount if he pitches
     league_rs <- train |> filter(pitched == 1) |>
-      summarise(lg_rs = sum(runs_saved) / sum(batters_faced), .by = is_starter)
+      summarise(lg_rs = sum(runs_saved) / sum(batters_faced),
+                lg_rp9 = 9 * sum(runs_prevented) / sum(innings), .by = is_starter)
     test <- test |>
       left_join(league_rs, by = "is_starter") |>
       mutate(exp_ip = p_pitch * ip_if_pitch,
              rs_per_bf_forecast = coalesce(rs_forecast, lg_rs),
+             rs_per_bf_forecast_opp = coalesce(rs_forecast_opp, rs_per_bf_forecast),
              exp_bf = p_pitch * bf_if_pitch,
-             exp_runs_saved = exp_bf * rs_per_bf_forecast) |>
-      select(-lg_rs)
+             exp_runs_saved = exp_bf * rs_per_bf_forecast,
+             exp_runs_saved_opp = exp_bf * rs_per_bf_forecast_opp,
+             # runs prevented (real runs): expected innings x his runs prevented per inning
+             rp9 = coalesce(rp9_forecast, lg_rp9),
+             rp9_opp = coalesce(rp9_forecast_opp, rp9),
+             exp_runs_prevented = exp_ip * rp9 / 9,
+             exp_runs_prevented_opp = exp_ip * rp9_opp / 9) |>
+      select(-lg_rs, -lg_rp9)
 
     # 4. Last: scale each team's relievers to its expected bullpen innings
     team_total <- train |> summarise(total = sum(innings), .by = c(game_pk, team_id, is_home)) |>
@@ -159,13 +186,16 @@ run_usage_models <- function() {
         exp_ip_scaled = exp_ip * factor,
         exp_bf_scaled = exp_bf * factor,
         exp_runs_saved_scaled = exp_runs_saved * factor,
+        exp_runs_saved_opp_scaled = exp_runs_saved_opp * factor,
+        exp_runs_prevented_scaled = exp_runs_prevented * factor,
+        exp_runs_prevented_opp_scaled = exp_runs_prevented_opp * factor,
         .by = c(game_pk, team_id)) |>
       select(-starter_exp, -relief_sum, -bullpen_target, -team_innings, -factor)
 
     # Baselines for scoring
     lg_rate <- mean(relief_train$pitched)
     lg_ip <- train |> summarise(lg_ip = mean(innings), .by = is_starter)
-    lg_rs_day <- train |> summarise(lg_rs_day = mean(runs_saved), .by = is_starter)
+    lg_rs_day <- train |> summarise(lg_rs_day = mean(runs_saved), lg_rp_day = mean(runs_prevented), .by = is_starter)
     test <- test |>
       left_join(lg_ip, by = "is_starter") |>
       left_join(lg_rs_day, by = "is_starter") |>
@@ -173,9 +203,12 @@ run_usage_models <- function() {
              base_p_rate = if_else(is_starter == 1, 1, coalesce(season_app_rate, lg_rate)))
 
     keep <- c("season", "date", "game_pk", "team_id", "team", "pitcher", "name", "is_starter",
-              "pitched", "innings", "batters_faced", "runs_saved",
+              "pitched", "innings", "batters_faced", "runs_saved", "runs_prevented", "runs",
+              "rp9", "rp9_opp", "exp_runs_prevented", "exp_runs_prevented_opp",
+              "exp_runs_prevented_scaled", "exp_runs_prevented_opp_scaled", "lg_rp_day",
               "p_pitch", "ip_if_pitch", "bf_if_pitch", "exp_ip", "exp_ip_scaled", "exp_bf", "exp_bf_scaled",
               "rs_per_bf_forecast", "exp_runs_saved", "exp_runs_saved_scaled", "ip_forecast_outing_model",
+              "rs_per_bf_forecast_opp", "exp_runs_saved_opp", "exp_runs_saved_opp_scaled",
               "base_p_league", "base_p_rate", "lg_ip", "lg_rs_day")
     done <- bind_rows(done, test[, keep])
     saveRDS(done, file)
@@ -215,8 +248,13 @@ usage_scoreboard <- function() {
     rows <- list(
       tibble(target = "innings", model = "league average", skill = 0),
       tibble(target = "innings", model = "usage model", skill = skill(q$innings, q$exp_ip, q$lg_ip)),
-      tibble(target = "runs saved", model = "league average", skill = 0),
-      tibble(target = "runs saved", model = "usage model", skill = skill(q$runs_saved, q$exp_runs_saved, q$lg_rs_day))
+      tibble(target = "runs prevented", model = "league average", skill = 0),
+      tibble(target = "runs prevented", model = "usage model", skill = skill(q$runs_prevented, q$exp_runs_prevented, q$lg_rp_day)),
+      tibble(target = "runs prevented", model = "usage model, with opponent lineup",
+             skill = skill(q$runs_prevented, q$exp_runs_prevented_opp, q$lg_rp_day)),
+      tibble(target = "run value (Statcast)", model = "usage model", skill = skill(q$runs_saved, q$exp_runs_saved, q$lg_rs_day)),
+      tibble(target = "run value (Statcast)", model = "usage model, with opponent lineup",
+             skill = skill(q$runs_saved, q$exp_runs_saved_opp, q$lg_rs_day))
     )
     if (who == "starter") {
       both <- q |> filter(!is.na(ip_forecast_outing_model))
@@ -227,8 +265,8 @@ usage_scoreboard <- function() {
                skill = skill(both$innings, both$ip_forecast_outing_model, both$lg_ip))), 2)
     }
     if (who == "reliever") {
-      rows <- append(rows, list(tibble(target = "runs saved", model = "usage model, scaled to team bullpen",
-                                       skill = skill(q$runs_saved, q$exp_runs_saved_scaled, q$lg_rs_day))))
+      rows <- append(rows, list(tibble(target = "runs prevented", model = "usage model, scaled to team bullpen",
+                                       skill = skill(q$runs_prevented, q$exp_runs_prevented_scaled, q$lg_rp_day))))
       rows <- append(rows, list(tibble(target = "innings", model = "usage model, scaled to team bullpen",
                                        skill = skill(q$innings, q$exp_ip_scaled, q$lg_ip))), 2)
       rows <- append(rows, list(tibble(target = "innings", model = "his appearance rate x league length",
@@ -256,6 +294,7 @@ usage_today <- function(team_code, day) {
     arrange(game_pk, desc(is_starter), desc(p_pitch)) |>
     transmute(name, starter = is_starter == 1, chance = sprintf("%.0f%%", 100 * p_pitch),
               ip_if_pitch = round(ip_if_pitch, 1), exp_ip = round(exp_ip, 2), exp_ip_scaled = round(exp_ip_scaled, 2),
-              exp_runs_saved = round(exp_runs_saved, 2),
-              actual = if_else(pitched == 1, sprintf("%.1f IP, %.2f runs saved", innings, runs_saved), "did not pitch"))
+              exp_runs_prevented = round(exp_runs_prevented_scaled, 2),
+              actual = if_else(pitched == 1, sprintf("%.1f IP, %d R, %.2f runs prevented", innings, as.integer(runs), runs_prevented),
+                               "did not pitch"))
 }

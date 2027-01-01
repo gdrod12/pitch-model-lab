@@ -27,7 +27,8 @@ forecast_settings <- list(
   seasons       = 2015:2026,
   park_years    = 3,      # park factors use the 3 seasons before
   park_shrink   = 2000,   # home plate appearances of pull toward "no effect"
-  batter_shrink = 200     # plate appearances of pull toward a batter's last season
+  batter_shrink = 200,    # plate appearances of pull toward a batter's last season
+  team_shrink   = 400     # ... and toward a team's last season (~10 games)
 )
 
 forecast_file <- function(name) {
@@ -200,11 +201,20 @@ build_lineup_strength <- function(seasons = forecast_settings$seasons) {
     filter(season %in% seasons) |>
     select(batter, season, game_date, xwoba_to_date, pa_before = n_before)
 
+  # A team's lineup strength to date, pulled toward its last season (or the
+  # league, for a team with no last season) so the first weeks aren't wild
+  team_shrink <- forecast_settings$team_shrink
+  team_last <- pa |>
+    summarise(prev_team = mean(xwoba), .by = c(batting_team, season)) |>
+    mutate(season = season + 1L)
   teams <- pa |>
     summarise(x = sum(xwoba), n = n(), .by = c(batting_team, season, game_date)) |>
     arrange(batting_team, game_date) |>
-    mutate(n_before = cumsum(n) - n,
-           team_xwoba_to_date = if_else(n_before > 0, (cumsum(x) - x) / n_before, NA_real_),
+    left_join(league, by = "season") |>
+    left_join(team_last, by = c("batting_team", "season")) |>
+    mutate(prior = coalesce(prev_team, lg),
+           n_before = cumsum(n) - n,
+           team_xwoba_to_date = (cumsum(x) - x + prior * team_shrink) / (n_before + team_shrink),
            .by = c(batting_team, season)) |>
     filter(season %in% seasons) |>
     select(team = batting_team, season, game_date, team_xwoba_to_date)
@@ -296,7 +306,8 @@ build_outings <- function(seasons = forecast_settings$seasons) {
   rows <- bind_rows(map(seasons, outings_one_season, pf = pf, batters = batters, teams = teams))
 
   league <- rows |>
-    summarise(lg_era = 9 * sum(earned_runs, na.rm = TRUE) / sum(outs / 3, na.rm = TRUE), .by = season)
+    summarise(lg_era = 9 * sum(earned_runs, na.rm = TRUE) / sum(outs / 3, na.rm = TRUE),
+              lg_ra9 = 9 * sum(runs, na.rm = TRUE) / sum(outs / 3, na.rm = TRUE), .by = season)
 
   outings <- rows |>
     left_join(league, by = "season") |>
@@ -305,6 +316,13 @@ build_outings <- function(seasons = forecast_settings$seasons) {
       role = if_else(games_started == 1, "start", "relief"),
       pf_gap = coalesce(pf_gap, 0), pf_woba = coalesce(pf_woba, 0), pf_runs = coalesce(pf_runs, 1), pf_era = coalesce(pf_era, 1),
       runs_saved_per_bf = runs_saved / pmax(1, batters_faced),
+      # Runs prevented: real runs. What an average pitcher would allow in his
+      # innings (league runs per 9 that season, times the park) minus the runs
+      # he allowed. (Statcast run value, runs_saved, prices every out the same
+      # whatever the situation, so it isn't on the runs scale: a 9-inning
+      # shutout is ~+6.3 run value but ~+4.3 runs prevented.)
+      runs_prevented = (outs / 3) * lg_ra9 / 9 * pf_era - runs,
+      rp_per9 = if_else(outs > 0, 9 * runs_prevented / (outs / 3), NA_real_),
       era = if_else(outs > 0, 9 * earned_runs / (outs / 3), NA_real_),
       era_minus = 100 * era / (lg_era * pf_era),
       k_pct = strikeouts / batters_faced, bb_pct = walks / batters_faced,
@@ -341,7 +359,7 @@ build_outings <- function(seasons = forecast_settings$seasons) {
       # length
       outs, innings, batters_faced, pitches,
       # runs
-      runs_saved, runs_saved_per_bf, runs, earned_runs, era, era_minus,
+      runs_saved, runs_saved_per_bf, runs_prevented, rp_per9, runs, earned_runs, era, era_minus,
       # results
       strikeouts, walks, hit_batters, hits, home_runs, k_pct, bb_pct,
       woba_allowed, xwoba_allowed, babip, lob_pct, hr_per_fb,
@@ -352,7 +370,7 @@ build_outings <- function(seasons = forecast_settings$seasons) {
       fb_type, fb_velo,
       # context
       days_rest, il_return, age, team_changed, new_season, career_outing, season_outing,
-      opp_xwoba_to_date, lineup_xwoba, pf_gap, pf_woba, pf_runs, pf_era, statcast_pa, lg_era
+      opp_xwoba_to_date, lineup_xwoba, pf_gap, pf_woba, pf_runs, pf_era, statcast_pa, lg_era, lg_ra9
     )
 
   saveRDS(outings, forecast_file("outings.rds"))

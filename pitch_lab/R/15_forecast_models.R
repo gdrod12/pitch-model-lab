@@ -32,15 +32,23 @@
 forecast_model_settings <- list(
   test_seasons = 2019:2026,
   roles = c("start", "relief"),
-  headline = c("innings", "rs_per_bf"),
-  xgb = list(eta = 0.05, max_depth = 6, subsample = 0.8, colsample_bytree = 0.8,
-             min_child_weight = 1, lambda = 1)
+  headline = c("innings", "rp_per9"),
+  xgb = list(eta = 0.05, max_depth = 6, subsample = 0.8, colsample_bytree = 0.8, lambda = 1),
+  # Every leaf of every tree must cover about this many batters' worth of
+  # outings, whatever the target's weights are (batters, innings, or one per
+  # outing), so no leaf can learn from a handful of outings
+  leaf_bf = 2000
 )
 
 # What we predict. y = the answer for the outing; alt = the longer version
 # we can also train on; w = how much each outing counts when scoring.
 forecast_targets <- list(
   innings    = list(y = "y_innings",    alt = "ip_per_outing", w = NULL),
+  # Runs prevented (real runs; Dec 31): the main run forecast. Per 9 innings
+  # (weighted by innings) and for the outing.
+  rp_per9        = list(y = "y_rp_per9",        alt = "rp_per9", w = "w_ip"),
+  runs_prevented = list(y = "y_runs_prevented", alt = NULL,      w = NULL),
+  # Statcast run value (every out priced the same), kept for comparison
   rs_per_bf  = list(y = "y_rs_per_bf",  alt = "rs_per_bf",     w = "w_bf"),
   runs_saved = list(y = "y_runs_saved", alt = NULL,            w = NULL),
   stuff      = list(y = "y_stuff",      alt = "stuff",         w = "w_bf"),
@@ -61,7 +69,9 @@ tcols <- function(target, role) {
   spec <- forecast_targets[[target]]
   if (forecast_state$horizon == "next") return(list(y = spec$y, w = spec$w))
   y <- alt_column(target, role)
-  list(y = y, w = if (is.null(y) || target == "innings") NULL else alt_weight(role))
+  list(y = y, w = if (is.null(y) || target == "innings") NULL
+                  else if (target == "rp_per9") paste0(if (role == "start") "y_next5_" else "y_next10_", "ip")
+                  else alt_weight(role))
 }
 
 alt_column <- function(target, role) {
@@ -84,8 +94,13 @@ input_groups <- function(cols) {
     velo     = intersect(c("last_velo", "velo_vs_season", "velo_vs_prior5"), cols),
     workload = intersect(c("last_pitches", "days_rest", "pitches_last3", "pitches_last7", "pitches_last30",
                            "season_ip_so_far", "season_pitches_so_far", "il_return"), cols),
-    # the gap park factor is the park input (pf_woba / pf_runs stay in the table for reference)
-    gameday  = intersect(c("is_home", "pf_gap", "opp_xwoba_to_date", "lineup_xwoba"), cols)
+    # The main forecast is NEUTRAL to the opponent: home/away and the park
+    # (the gap park factor; pf_woba / pf_runs stay in the table for
+    # reference), no lineup. The version with the opponent's lineup strength
+    # is run alongside (opponent_input, below). The batters he ended up facing
+    # (lineup_xwoba) are never an input: for a reliever that's only known
+    # afterwards and goes with the result (Dec 30 review).
+    gameday  = intersect(c("is_home", "pf_gap"), cols)
   )
 }
 
@@ -93,12 +108,16 @@ input_groups <- function(cols) {
 stat_kind <- function(col) {
   case_when(
     grepl("_(stuff|pitching)$", col) ~ "grades",
-    grepl("_(rs_per_bf|era_minus|k_pct|bb_pct|xwoba|babip|lob_pct|hr_per_fb)$", col) ~ "results",
+    grepl("_(rs_per_bf|rp_per9|era_minus|k_pct|bb_pct|xwoba|babip|lob_pct|hr_per_fb)$", col) ~ "results",
     TRUE ~ "neutral"
   )
 }
 
 full_inputs <- function(cols) unlist(input_groups(cols), use.names = FALSE)
+
+# The side-by-side version adds the opponent's lineup strength before the game
+opponent_input <- "opp_xwoba_to_date"
+with_opponent <- function(cols) c(full_inputs(cols), intersect(opponent_input, cols))
 
 load_forecast_inputs <- function() readRDS(forecast_file("forecast_inputs.rds"))
 
@@ -168,7 +187,9 @@ combine_blocks <- function(df, prefixes, stat) {
   num <- 0; den <- 0
   for (p in prefixes) {
     v <- df[[paste0(p, "_", stat)]]
-    wcol <- if (stat %in% c("ip_per_outing", "pitches_per_outing")) paste0(p, "_outings") else paste0(p, "_bf")
+    wcol <- if (stat %in% c("ip_per_outing", "pitches_per_outing")) paste0(p, "_outings")
+            else if (stat == "rp_per9") (if (p == "last") "last_total_ip" else paste0(p, "_ip"))
+            else paste0(p, "_bf")
     w <- df[[wcol]]
     if (is.null(v) || is.null(w)) next
     use <- !is.na(v) & !is.na(w)
@@ -179,7 +200,7 @@ combine_blocks <- function(df, prefixes, stat) {
 }
 
 baseline_stat <- function(target) {
-  switch(target, innings = "ip_per_outing", runs_saved = "rs_per_bf", target)
+  switch(target, innings = "ip_per_outing", runs_saved = "rs_per_bf", runs_prevented = "rp_per9", target)
 }
 
 run_baselines <- function(x = load_forecast_inputs(), horizon = "next") {
@@ -202,6 +223,10 @@ run_baselines <- function(x = load_forecast_inputs(), horizon = "next") {
         # runs saved = run value per batter x his usual batters per outing
         bf_per <- combine_blocks(test, versions[[v]], "bf") / pmax(1, combine_blocks(test, versions[[v]], "outings"))
         p <- p * bf_per
+      }
+      if (target == "runs_prevented") {
+        # runs prevented = per 9 innings / 9 x his usual innings per outing
+        p <- p / 9 * combine_blocks(test, versions[[v]], "ip_per_outing")
       }
       coalesce(p, league)
     }, x = x, horizon = horizon)
@@ -256,7 +281,7 @@ run_time_series <- function(x = load_forecast_inputs(), horizon = "next",
   learned <- list()
   run_grid("time_series", function(train, test, target, role) {
     spec <- forecast_targets[[target]]   # the filter always learns from single outings
-    per_role <- target %in% c("innings", "runs_saved")
+    per_role <- target %in% c("innings", "runs_saved", "runs_prevented")
     all <- x |> filter(season <= max(test$season), if (per_role) role == !!role else TRUE) |>
       mutate(.series = if (per_role) paste(pitcher, role) else as.character(pitcher))
     # Work in standard units so one grid fits every target: noise = 1 per weight unit
@@ -293,12 +318,18 @@ xgb_fit <- function(train, inputs, y, w = NULL, objective = "reg:squarederror", 
   yv <- train[[y]]; wv <- if (is.null(w)) rep(1, nrow(train)) else train[[w]]
   keep <- !is.na(yv) & !is.na(wv) & wv > 0
   train <- train[keep, ]; yv <- yv[keep]; wv <- wv[keep]
+  # the leaf floor in this target's weight units
+  bf <- if ("w_bf" %in% names(train)) train$w_bf else NULL
+  mcw <- if (!is.null(bf) && sum(bf, na.rm = TRUE) > 0) {
+    forecast_model_settings$leaf_bf * sum(wv) / sum(bf, na.rm = TRUE)
+  } else 1
   set.seed(1)
   hold <- train$pitcher %in% sample(unique(train$pitcher), ceiling(0.15 * length(unique(train$pitcher))))
   dm <- function(i) xgb.DMatrix(as.matrix(train[i, inputs]), label = yv[i], weight = wv[i],
                                 missing = NA, nthread = lab$n_threads)
   xgb.train(
-    params = c(list(objective = objective, nthread = lab$n_threads, seed = 1), forecast_model_settings$xgb, extra),
+    params = modifyList(c(list(objective = objective, nthread = lab$n_threads, seed = 1, min_child_weight = mcw),
+                          forecast_model_settings$xgb), extra),
     data = dm(!hold), nrounds = 5000, evals = list(stopping = dm(hold)),
     early_stopping_rounds = 50, verbose = 0
   )
@@ -325,6 +356,9 @@ xgb_runner <- function(inputs, train_on = "next") {
 run_xgboost <- function(targets = names(forecast_targets), x = load_forecast_inputs(), horizon = "next") {
   inputs <- full_inputs(names(x))
   run_grid("xgb_full", xgb_runner(inputs, "next"), targets = targets, x = x, horizon = horizon)
+  # side by side: the same model, plus the opponent's lineup strength
+  run_grid("xgb_full_with_opponent", xgb_runner(with_opponent(names(x)), "next"),
+           targets = targets, x = x, horizon = horizon)
   if (horizon == "window") return(invisible(NULL))   # at the window horizon, xgb_full IS trained on the window
   with_alt <- targets[!vapply(targets, function(t) is.null(forecast_targets[[t]]$alt), logical(1))]
   run_grid("xgb_full_trained_longer", xgb_runner(inputs, "longer"), targets = with_alt, x = x)
@@ -487,12 +521,13 @@ outing_amounts <- function(o) {
   o |> transmute(
     pitcher, game_pk, season, role, game_date,
     n_out = 1L, bf = coalesce(batters_faced, 0L), ip = coalesce(innings, 0), rs = coalesce(runs_saved, 0),
+    rp = coalesce(runs_prevented, 0),
     stuff_w = coalesce(stuff_grade * batters_faced, 0), stuff_bf = if_else(is.na(stuff_grade), 0L, coalesce(batters_faced, 0L)),
     pitch_w = coalesce(pitching_grade * batters_faced, 0), pitch_bf = if_else(is.na(pitching_grade), 0L, coalesce(batters_faced, 0L)),
     k = coalesce(strikeouts, 0L), bb = coalesce(walks, 0L), er = coalesce(earned_runs, 0L),
     lg = coalesce(innings * lg_era * pf_era, 0))
 }
-amount_cols <- c("n_out", "bf", "ip", "rs", "stuff_w", "stuff_bf", "pitch_w", "pitch_bf", "k", "bb", "er", "lg")
+amount_cols <- c("n_out", "bf", "ip", "rs", "rp", "stuff_w", "stuff_bf", "pitch_w", "pitch_bf", "k", "bb", "er", "lg")
 
 # Sums over this outing and the next (n - 1) in the same role that season
 window_amounts <- function(m, n_start = 5, n_relief = 10) {
@@ -511,6 +546,7 @@ ceiling_rates <- function(r, a) {
   rate <- function(num, den) if_else(den > 0, num / den, NA_real_)
   list(
     innings = rate(r$ip, r$n_out), runs_saved = rate(r$rs, r$n_out),
+    runs_prevented = rate(r$rp, r$n_out), rp_per9 = 9 * rate(a$rp, a$ip),
     rs_per_bf = rate(a$rs, a$bf), stuff = rate(a$stuff_w, a$stuff_bf), pitching = rate(a$pitch_w, a$pitch_bf),
     k_pct = rate(a$k, a$bf), bb_pct = rate(a$bb, a$bf), era_minus = 100 * 9 * rate(a$er, a$lg),
     bf = a$bf)
@@ -585,7 +621,7 @@ run_windows <- function(x = load_forecast_inputs()) {
   message("== Windows: baselines ==");        run_baselines(x = x, horizon = "window")
   message("== Windows: time series ==");      run_time_series(x = x, horizon = "window")
   message("== Windows: full model ==");       run_xgboost(x = x, horizon = "window")
-  message("== Windows: stuff vs results =="); run_stuff_vs_results(targets = c("innings", "rs_per_bf", "era_minus"),
+  message("== Windows: stuff vs results =="); run_stuff_vs_results(targets = c("innings", "rp_per9", "rs_per_bf", "era_minus"),
                                                                     x = x, horizon = "window")
   message("== Windows: ceilings ==");         run_ceilings(x = x, horizon = "window")
   message("== Windows: future bar ==");       run_future_bar(x = x, horizon = "window")
@@ -620,14 +656,15 @@ run_grade_translation <- function(x = load_forecast_inputs()) {
     name <- paste0("translate_", v, if (what == "actual_that_day") "_actual_that_day" else "")
     message("Translation: ", name)
     run_grid(name, function(train, test, target, role) {
-      d <- tibble(y = train$y_rs_per_bf, w = train$w_bf, g_stuff = train$y_stuff, g_pitching = train$y_pitching) |>
+      spec <- forecast_targets[[target]]
+      d <- tibble(y = train[[spec$y]], w = train[[spec$w]], g_stuff = train$y_stuff, g_pitching = train$y_pitching) |>
         filter(!is.na(y), !is.na(w), w > 0, !is.na(g_stuff), !is.na(g_pitching))
       fit <- mgcv::gam(as.formula(paste("y ~", versions[[v]])), data = d, weights = w / mean(w))
       nd <- if (what == "forecast") tibble(g_stuff = test$fc_stuff, g_pitching = test$fc_pitching)
             else tibble(g_stuff = test$y_stuff, g_pitching = test$y_pitching)
       league <- sum(d$y * d$w) / sum(d$w)
       coalesce(as.numeric(predict(fit, newdata = nd)), league)
-    }, targets = "rs_per_bf", x = x, horizon = "next")
+    }, targets = c("rp_per9", "rs_per_bf"), x = x, horizon = "next")
   }
 }
 
@@ -641,7 +678,7 @@ run_grade_translation <- function(x = load_forecast_inputs()) {
 model_kind <- function(model) {
   case_when(
     grepl("^baseline", model) ~ "1 baseline",
-    model %in% c("time_series", "xgb_full", "xgb_full_trained_longer") ~ "2 forecast",
+    model %in% c("time_series", "xgb_full", "xgb_full_with_opponent", "xgb_full_trained_longer") ~ "2 forecast",
     grepl("^helps_", model) ~ "3 what helps",
     grepl("^history_", model) ~ "4 stuff vs results",
     grepl("^translate_", model) & !grepl("actual_that_day", model) ~ "5 grade -> runs",
@@ -661,7 +698,8 @@ forecast_scoreboard <- function(horizon = c("next", "window"), detail = FALSE) {
   base <- pooled |> filter(model == "baseline_league_average") |> select(horizon, target, role, base = mse)
   board <- pooled |> left_join(base, by = c("horizon", "target", "role")) |>
     mutate(skill = 1 - mse / base, kind = model_kind(model))
-  target_order <- c("innings", "rs_per_bf", "runs_saved", "stuff", "pitching", "k_pct", "bb_pct", "era_minus")
+  target_order <- c("innings", "rp_per9", "runs_prevented", "rs_per_bf", "runs_saved", "stuff", "pitching",
+                    "k_pct", "bb_pct", "era_minus")
   for (h in intersect(horizon, unique(board$horizon))) for (r in c("start", "relief")) {
     title <- paste0(if (r == "start") "STARTERS" else "RELIEVERS", ": ",
                     if (h == "next") "the next outing" else if (r == "start") "the next 5 starts" else "the next 10 relief outings")

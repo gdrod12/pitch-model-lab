@@ -255,3 +255,72 @@ change. Nothing here has been approved yet.
 - **Starter innings, both ways:** the scoreboard compares the usage model's
   and the full outing model's innings forecasts on the same starts.
 - Usage seasons stay 2020-2026 (rosters start in 2020).
+
+### Forecast explorer (asked for Dec 30, built that night)
+- `build_forecast_explorer()` (R/18_explorer.R) writes
+  reports/forecast_explorer.html: Day (games and every rostered pitcher,
+  sortable), Game (both staffs), Pitcher (each outing's forecast, 10th-90th
+  range and actual, chart + table). Test seasons only. Git-ignored.
+- **Projected runs allowed** (my choice): a x expected innings x park ERA
+  factor + b x expected runs saved, with a and b fit on every outing of the
+  3 seasons before (runs ~ innings + runs saved; about a = 0.48, b = -0.92,
+  the same for starters and relievers). Runs saved is per batter against an
+  average result (an out is worth ~0.25 runs), so 8 scoreless innings is
+  about +5.5 runs saved; the fit converts it to the runs-allowed scale.
+  (First version subtracted runs saved directly; fixed the same night.)
+  Usage-model numbers scaled to the bullpen; a team = sum over its staff.
+  Actual = runs charged to its pitchers.
+- **ERA equivalent** (asked for; method my choice): the ERA a run value per
+  batter "feels like" in a neutral park. Fit per test season on
+  pitcher-seasons (20+ IP) of the 3 seasons before: park-neutral ERA ~ run
+  value per batter, weighted by innings. About 4.1 - 32.6 x RV/batter,
+  same for starters and relievers (R-squared ~.73). Shown everywhere the
+  run value forecast is; floored at 0.00 (one great outing "feels like" 0).
+- **Rankings tab:** every pitcher-day in one list, rank by any column.
+
+### Forecast fixes (approved Dec 30, ~9:25 pm)
+Found from the explorer: relievers' run value forecasts were ~3x too spread
+(top reliever days at +0.14 per batter, "0.00 ERA").
+- **Approved:** the batters he actually faced (lineup_xwoba) are no longer an
+  input. For relievers that's only known afterwards and goes with the result;
+  two-thirds of their apparent skill came from it.
+- **Approved:** a team's lineup strength to date is pulled toward its last
+  season by 400 PA (~10 games) (`forecast_settings$team_shrink`); early-
+  season values were wild (sd .05 in March vs .013 later).
+- **Approved:** bigger leaves: every leaf must cover ~2,000 batters' worth of
+  outings (`forecast_model_settings$leaf_bf`), converted to each target's
+  weight units. Was 1 (one outing could make a leaf).
+- **Gavin's call:** the main forecast is NEUTRAL to the opponent (home/away
+  and park only). A side-by-side version adds the opponent's lineup strength
+  before the game (`xgb_full_with_opponent`; `rs_forecast_opp` per day;
+  grey "vs opp" columns in the explorer). Reason: the eventual betting model
+  will want the player projection separate from the matchup.
+- **Not now:** shrinking forecasts afterwards with a line fit on earlier
+  seasons (slopes are already 0.8-1.0 after the fixes).
+- Test (2025-26): relief day-forecast slope 0.24 -> 0.82 (max 0.152 -> 0.069);
+  starters 1.00. Relievers' runs saved per day -0.2% -> +0.2%; starters
+  2.5%. Neutral vs with-opponent: nearly identical (2.5% vs 2.4% starters).
+- Choice made while building: "neutral" keeps home/away and the park; only
+  the opponent's lineup is left out.
+
+### Runs prevented (Gavin's call, Dec 31 morning)
+Statcast run value (runs_saved) prices every event the same whatever the
+situation (every out ~ -0.24), so it isn't on the runs scale: a 9-inning
+shutout is +6.3 run value but ~+4.5 real runs. Across 2026 half-innings,
+run value moves only 0.75 per real run.
+- **Gavin: the forecast is on real runs prevented.** runs_prevented =
+  innings x league runs per 9 (that season) / 9 x park ERA factor - runs
+  allowed; rp_per9 = the same per 9 innings. New forecast targets
+  `rp_per9` (weighted by innings) and `runs_prevented`; also in the history
+  blocks as inputs (rp_per9 by block), the windows, ceilings, grade
+  translation, the usage model (expected runs prevented = expected innings x
+  rp_per9 / 9) and the explorer.
+- Choices made while building: Statcast run value stays as a comparison
+  target ("Statcast run value"), not deleted. Runs are all runs (not just
+  earned). The ERA equivalent is now (league RA/9 - runs prevented per 9) x
+  the league's earned share (3 seasons before); projected runs allowed =
+  league RA/9 / 9 x expected innings x park - expected runs prevented. No
+  regression conversion needed any more.
+- Test (2025-26): starters rp_per9 1.5% (vs opp 1.6%), runs prevented per
+  outing 2.1% (2.3%); relievers 0.2%. Misiorowski's 6/12 shutout: 4.69 runs
+  prevented (was 6.34 run value).

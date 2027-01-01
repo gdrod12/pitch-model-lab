@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Forecast explorer</title>
+<style>
+  :root { --ink:#1d2433; --soft:#5b6475; --line:#e3e6ec; --bg:#f6f7f9; --card:#fff;
+          --blue:#2f6fdb; --band:rgba(47,111,219,.14); --good:#1f9d63; --bad:#d64545; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--bg); }
+  header { background:var(--card); border-bottom:1px solid var(--line); padding:14px 22px; display:flex; gap:18px; align-items:center; flex-wrap:wrap; position:sticky; top:0; z-index:5; }
+  h1 { font-size:17px; margin:0 10px 0 0; }
+  .tabs button, .pill { border:1px solid var(--line); background:#fff; padding:6px 12px; border-radius:7px; cursor:pointer; font:inherit; color:var(--ink); }
+  .tabs button.on, .pill.on { background:var(--ink); color:#fff; border-color:var(--ink); }
+  select, input { font:inherit; padding:6px 8px; border:1px solid var(--line); border-radius:7px; background:#fff; color:var(--ink); }
+  main { padding:18px 22px 60px; max-width:1400px; margin:0 auto; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin-bottom:16px; }
+  .card h2 { font-size:15px; margin:0 0 10px; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:10px; }
+  .muted { color:var(--soft); }
+  table { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums; }
+  th, td { padding:5px 8px; border-bottom:1px solid var(--line); text-align:right; white-space:nowrap; }
+  th { font-weight:600; color:var(--soft); cursor:pointer; user-select:none; position:sticky; top:0; background:var(--card); }
+  th:first-child, td:first-child, th.l, td.l { text-align:left; }
+  tr.click { cursor:pointer; } tr.click:hover { background:#f1f5fd; }
+  td.link { color:var(--blue); cursor:pointer; } td.link:hover { text-decoration:underline; }
+  tfoot td { font-weight:600; border-top:2px solid var(--line); }
+  .two { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  @media (max-width:1000px) { .two { grid-template-columns:1fr; } }
+  .scroll { max-height:560px; overflow:auto; }
+  .in { color:var(--good); } .out { color:var(--bad); }
+  .tag { font-size:11px; padding:1px 6px; border-radius:5px; background:#eef1f6; color:var(--soft); }
+  svg text { font-size:11px; fill:var(--soft); }
+  .note { font-size:12px; color:var(--soft); margin-top:8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Forecast explorer</h1>
+  <div class="tabs"><button data-v="day" class="on">Day</button> <button data-v="game">Game</button> <button data-v="pitcher">Pitcher</button> <button data-v="rank">Rankings</button></div>
+  <label class="muted">Season <select id="season"></select></label>
+  <span class="muted" id="about"></span>
+</header>
+<main>
+  <section id="v-day">
+    <div class="card">
+      <div class="row">
+        <button class="pill" id="prev">&larr;</button>
+        <select id="date"></select>
+        <button class="pill" id="next">&rarr;</button>
+        <span class="muted" id="daysum"></span>
+      </div>
+      <h2>Games</h2>
+      <table id="games"></table>
+      <div class="note">Main numbers are neutral to the opponent; the grey "vs opp" numbers add the opponent's lineup strength. Projected runs allowed = each pitcher's expected innings &times; league runs per inning (park-adjusted) &minus; his expected runs prevented, added up over the team's staff. All in real runs. Click a game for its pitchers.</div>
+    </div>
+    <div class="card">
+      <div class="row"><h2 style="margin:0">Every rostered pitcher</h2>
+        <button class="pill on" data-r="all">All</button><button class="pill" data-r="1">Starters</button><button class="pill" data-r="0">Relievers</button>
+        <input id="dayq" placeholder="Filter name or team"></div>
+      <div class="scroll"><table id="daytab"></table></div>
+    </div>
+  </section>
+
+  <section id="v-game" hidden>
+    <div class="card"><h2 id="gtitle">Pick a game on the Day page</h2><div class="muted" id="gsub"></div></div>
+    <div class="two" id="gteams"></div>
+  </section>
+
+  <section id="v-rank" hidden>
+    <div class="card">
+      <div class="row"><h2 style="margin:0">Every pitcher-day of the season</h2>
+        <button class="pill on" data-k="all">All</button><button class="pill" data-k="1">Starters</button><button class="pill" data-k="0">Relievers</button>
+        <label class="muted"><input type="checkbox" id="rpitched"> only days he pitched</label>
+        <input id="rankq" placeholder="Filter name or team"></div>
+      <div class="muted" id="ranksum"></div>
+      <div class="scroll" style="max-height:760px"><table id="ranktab"></table></div>
+      <div class="note">One row per pitcher per day he was on a roster, so the same pitcher shows up many times. Click a column to rank by it; click a row for his page. ERA equiv. = (league runs per 9 &minus; his runs prevented per 9 forecast) &times; the league's earned share of runs, in a neutral park (both from the seasons before). ERA in this park is the same number times that ballpark's factor.</div>
+    </div>
+  </section>
+
+  <section id="v-pitcher" hidden>
+    <div class="card">
+      <div class="row">
+        <input id="pq" list="plist" placeholder="Type a pitcher" style="min-width:260px"><datalist id="plist"></datalist>
+        <span id="stats"></span>
+      </div>
+      <h2 id="ptitle"></h2>
+      <div class="muted" id="psub"></div>
+      <div id="chart"></div>
+      <div class="note" id="pnote"></div>
+    </div>
+    <div class="card"><div class="scroll"><table id="ptab"></table></div></div>
+  </section>
+</main>
+<script>
+const INFO = /*INFO*/null;
+const $ = id => document.getElementById(id);
+const T = INFO.targets, TK = Object.keys(T);
+let season = INFO.seasons[INFO.seasons.length - 1], view = 'day', S = null;
+let gameSel = null, pitcherSel = null, statSel = 'innings', roleSel = 'all', rankRole = 'all';
+
+// ---- data loading (one file per season) ----
+const loaded = {};
+function load(s) {
+  return new Promise((ok, bad) => {
+    if (window.FE_DATA && FE_DATA[s]) return ok(FE_DATA[s]);
+    const el = document.createElement('script');
+    el.src = INFO.data_folder + '/' + s + '.js';
+    el.onload = () => ok(FE_DATA[s]); el.onerror = () => bad();
+    document.head.appendChild(el);
+  });
+}
+// column store -> row objects
+function rows(cols) {
+  const k = Object.keys(cols), n = cols[k[0]].length, out = new Array(n);
+  for (let i = 0; i < n; i++) { const r = {}; for (const c of k) r[c] = cols[c][i]; out[i] = r; }
+  return out;
+}
+
+// ---- formatting ----
+const pct = new Set(['k_pct', 'bb_pct']);
+function f(v, tg) {
+  if (v == null || Number.isNaN(v)) return '';
+  if (pct.has(tg)) return (100 * v).toFixed(1) + '%';
+  if (tg === 'rs_per_bf') return v.toFixed(3);
+  if (tg === 'rp_per9' || tg === 'runs_prevented') return v.toFixed(2);
+  if (tg === 'era_eq' || tg === 'era_eq_opp') return v.toFixed(2);
+  if (tg === 'stuff' || tg === 'pitching' || tg === 'era_minus') return v.toFixed(0);
+  return v.toFixed(1);
+}
+const n1 = v => v == null ? '' : (+v).toFixed(1), n2 = v => v == null ? '' : (+v).toFixed(2);
+const pc = v => v == null ? '' : Math.round(100 * v) + '%';
+
+// ---- sortable table ----
+function table(el, cols, data, opts = {}) {
+  let key = opts.sort || null, dir = opts.dir || -1;
+  function draw() {
+    let d = data;
+    if (key) {
+      const vf = cols.find(c => c.k === key).v;
+      d = data.map(r => [vf(r), r]).sort((a, b) => {
+        const x = a[0], y = b[0];
+        if (x == null) return y == null ? 0 : 1; if (y == null) return -1;
+        return (x > y ? 1 : x < y ? -1 : 0) * dir;
+      }).map(p => p[1]);
+    }
+    let h = '<thead><tr>' + (opts.rank ? '<th>#</th>' : '') + cols.map(c => `<th data-k="${c.k}" class="${c.l ? 'l' : ''}" title="${c.tip || ''}">${c.h}${key === c.k ? (dir < 0 ? ' ▾' : ' ▴') : ''}</th>`).join('') + '</tr></thead><tbody>';
+    const lim = opts.limit || 3000;
+    d.slice(0, lim).forEach((r, i) => {
+      h += `<tr${opts.click ? ' class="click"' : ''}>` + (opts.rank ? `<td>${i + 1}</td>` : '') + cols.map(c => `<td class="${c.l ? 'l' : ''} ${c.cls ? c.cls(r) : ''}">${c.f ? c.f(r) : (c.v(r) ?? '')}</td>`).join('') + '</tr>';
+    });
+    h += '</tbody>';
+    if (opts.foot) h += '<tfoot><tr>' + opts.foot.map(x => `<td>${x}</td>`).join('') + '</tr></tfoot>';
+    el.innerHTML = h;
+    el.querySelectorAll('th[data-k]').forEach(th => th.onclick = () => { const k = th.dataset.k; if (key === k) dir = -dir; else { key = k; dir = -1; } draw(); });
+    if (opts.click) [...el.querySelectorAll('tbody tr')].forEach((tr, i) => tr.onclick = e => opts.click(d[i], e));
+    if (opts.cellclick) el.querySelectorAll('td.link').forEach(td => td.onclick = e => { e.stopPropagation(); opts.cellclick(td.dataset.p); });
+  }
+  draw();
+}
+
+// ---- season ----
+async function setSeason(s) {
+  season = +s;
+  $('about').textContent = 'Loading ' + s + '…';
+  const raw = await load(s);
+  S = { outings: rows(raw.outings), days: rows(raw.days), games: rows(raw.games) };
+  S.dates = [...new Set(S.games.map(g => g.d))].sort();
+  S.byDate = {}; for (const r of S.days) (S.byDate[r.d] ||= []).push(r);
+  S.gamesByDate = {}; for (const g of S.games) (S.gamesByDate[g.d] ||= []).push(g);
+  S.daysByGame = {}; for (const r of S.days) (S.daysByGame[r.g] ||= []).push(r);
+  S.outByPitcher = {}; for (const r of S.outings) (S.outByPitcher[r.p] ||= []).push(r);
+  S.outByGame = {}; for (const r of S.outings) S.outByGame[r.p + '_' + r.g] = r;
+  S.opp = {}; for (const g of S.games) S.opp[g.g + '_' + g.t] = (g.h ? 'vs ' : '@ ') + (g.o || '');
+  $('date').innerHTML = S.dates.map(d => `<option>${d}</option>`).join('');
+  $('date').value = S.dates[Math.floor(S.dates.length / 2)];
+  const names = {}; for (const r of S.outings) names[r.p] = r.n;
+  S.names = names;
+  $('plist').innerHTML = Object.entries(names).sort((a, b) => a[1].localeCompare(b[1])).map(([p, n]) => `<option value="${n}">`).join('');
+  $('about').textContent = `Forecasts made without seeing ${s}. Built ${INFO.built}.`;
+  gameSel = null;
+  render();
+}
+
+// ---- Day ----
+function renderDay() {
+  const d = $('date').value, gs = S.gamesByDate[d] || [];
+  const byGame = {}; for (const g of gs) (byGame[g.g] ||= []).push(g);
+  const games = Object.values(byGame).map(ts => {
+    const away = ts.find(t => t.h === 0) || ts[0], home = ts.find(t => t !== away) || {};
+    return { g: away.g, away, home };
+  });
+  let tot = 0, err = 0, n = 0;
+  for (const x of games) for (const t of [x.away, x.home]) if (t.ara != null && t.pra != null) { n++; err += Math.abs(t.pra - t.ara); }
+  $('daysum').textContent = `${games.length} games · projected runs allowed missed by ${n ? (err / n).toFixed(2) : '–'} per team on average`;
+  table($('games'), [
+    { k: 'a', h: 'Away', l: 1, v: r => r.away.t, f: r => `<b>${r.away.t}</b> <span class="muted">${r.away.sp || ''}</span>` },
+    { k: 'apra', h: 'Proj RA', v: r => r.away.pra, f: r => n2(r.away.pra), tip: 'Projected runs allowed by the away staff (neutral to the opponent)' },
+    { k: 'aprao', h: 'vs opp', v: r => r.away.prao, f: r => `<span class="muted">${n2(r.away.prao)}</span>`, tip: 'Same, with the opponent lineup strength' },
+    { k: 'aara', h: 'Actual RA', v: r => r.away.ara },
+    { k: 'h', h: 'Home', l: 1, v: r => r.home.t, f: r => `<b>${r.home.t || ''}</b> <span class="muted">${r.home.sp || ''}</span>` },
+    { k: 'hpra', h: 'Proj RA', v: r => r.home.pra, f: r => n2(r.home.pra) },
+    { k: 'hprao', h: 'vs opp', v: r => r.home.prao, f: r => `<span class="muted">${n2(r.home.prao)}</span>` },
+    { k: 'hara', h: 'Actual RA', v: r => r.home.ara },
+    { k: 'tot', h: 'Proj total', v: r => (r.away.pra ?? 0) + (r.home.pra ?? 0), f: r => n2((r.away.pra ?? 0) + (r.home.pra ?? 0)) },
+    { k: 'atot', h: 'Actual total', v: r => (r.away.ara ?? 0) + (r.home.ara ?? 0) },
+  ], games, { click: r => { gameSel = r.g; show('game'); } });
+
+  const q = $('dayq').value.toLowerCase();
+  let ps = (S.byDate[d] || []).filter(r => roleSel === 'all' || String(r.st) === roleSel);
+  if (q) ps = ps.filter(r => (r.n || '').toLowerCase().includes(q) || (r.t || '').toLowerCase().includes(q));
+  table($('daytab'), [
+    { k: 'n', h: 'Pitcher', l: 1, v: r => r.n, f: r => `<span class="lk">${r.n}</span>` },
+    { k: 't', h: 'Team', l: 1, v: r => r.t },
+    { k: 'st', h: 'Role', l: 1, v: r => r.st, f: r => r.st ? 'Starter' : 'Relief' },
+    { k: 'ch', h: 'Chance', v: r => r.ch, f: r => pc(r.ch), tip: 'Chance he pitches' },
+    { k: 'ip', h: 'Exp IP', v: r => r.ip, f: r => n2(r.ip), tip: 'Expected innings (chance x innings if he pitches, scaled to the bullpen)' },
+    { k: 'ra', h: 'Exp RA', v: r => r.ra, f: r => n2(r.ra), tip: 'Expected runs allowed' },
+    { k: 'xp', h: 'Exp runs prevented', v: r => r.xp, f: r => n2(r.xp), tip: 'Real runs: an average pitcher\'s runs in his expected innings (park-adjusted) minus his' },
+    { k: 'rp', h: 'Runs prev. / 9 fcst', v: r => r.rp, f: r => n2(r.rp), tip: 'His runs prevented per 9 innings forecast (higher = better)' },
+    { k: 'er', h: 'ERA equiv.', v: r => r.er == null ? null : -r.er, f: r => n2(r.er), tip: 'The ERA his runs prevented forecast works out to (neutral park); ranked low to high' },
+    { k: 'ero', h: 'ERA vs opp', v: r => r.ero == null ? null : -r.ero, f: r => `<span class="muted">${n2(r.ero)}</span>`, tip: 'ERA equivalent with the opponent lineup strength' },
+    { k: 'pt', h: 'Pitched', l: 1, v: r => r.pt, f: r => r.pt ? '✓' : '' },
+    { k: 'aip', h: 'IP', v: r => r.pt ? r.aip : null, f: r => r.pt ? n1(r.aip) : '' },
+    { k: 'ara', h: 'R', v: r => r.pt ? r.ara : null, f: r => r.pt ? (r.ara ?? '') : '' },
+    { k: 'arp', h: 'Runs prevented', v: r => r.pt ? r.arp : null, f: r => r.pt ? n2(r.arp) : '', tip: 'Real runs: an average pitcher\'s runs in his innings (park-adjusted) minus the runs he allowed' },
+  ], ps, { sort: 'ch', click: r => { pitcherSel = r.p; show('pitcher'); } });
+}
+
+// ---- Game ----
+function renderGame() {
+  if (!gameSel || !S.daysByGame[gameSel]) { $('gtitle').textContent = 'Pick a game on the Day page'; $('gsub').textContent = ''; $('gteams').innerHTML = ''; return; }
+  const ps = S.daysByGame[gameSel], tm = S.games.filter(g => g.g === gameSel);
+  const away = tm.find(t => t.h === 0) || tm[0], home = tm.find(t => t !== away) || tm[1];
+  $('gtitle').textContent = `${away.t} @ ${home ? home.t : ''}`;
+  $('gsub').textContent = `${away.d} · projected runs allowed: ${away.t} ${n2(away.pra)}, ${home ? home.t + ' ' + n2(home.pra) : ''} · actual: ${away.t} ${away.ara}, ${home ? home.t + ' ' + home.ara : ''}`;
+  $('gteams').innerHTML = '';
+  for (const t of [away, home].filter(Boolean)) {
+    const card = document.createElement('div'); card.className = 'card';
+    card.innerHTML = `<h2>${t.t} pitchers</h2><table></table>`;
+    $('gteams').appendChild(card);
+    const mine = ps.filter(r => r.t === t.t);
+    const sum = k => mine.reduce((a, r) => a + (r[k] || 0), 0);
+    table(card.querySelector('table'), [
+      { k: 'n', h: 'Pitcher', l: 1, v: r => r.n },
+      { k: 'st', h: 'Role', l: 1, v: r => r.st, f: r => r.st ? 'Starter' : 'Relief' },
+      { k: 'ch', h: 'Chance', v: r => r.ch, f: r => pc(r.ch) },
+      { k: 'ip', h: 'Exp IP', v: r => r.ip, f: r => n2(r.ip) },
+      { k: 'ra', h: 'Exp RA', v: r => r.ra, f: r => n2(r.ra) },
+      { k: 'er', h: 'ERA equiv.', v: r => r.er == null ? null : -r.er, f: r => n2(r.er), tip: 'The ERA his runs prevented forecast works out to (neutral park); ranked low to high' },
+      { k: 'ero', h: 'ERA vs opp', v: r => r.ero == null ? null : -r.ero, f: r => `<span class="muted">${n2(r.ero)}</span>`, tip: 'ERA equivalent with the opponent lineup strength' },
+      { k: 'rao', h: 'RA vs opp', v: r => r.rao, f: r => `<span class="muted">${n2(r.rao)}</span>`, tip: 'Expected runs allowed with the opponent lineup strength' },
+      { k: 'aip', h: 'IP', v: r => r.pt ? r.aip : null, f: r => r.pt ? n1(r.aip) : '<span class="muted">–</span>' },
+      { k: 'ara', h: 'R', v: r => r.pt ? r.ara : null, f: r => r.pt ? (r.ara ?? '') : '' },
+    ], mine, { sort: 'ip', click: r => { pitcherSel = r.p; show('pitcher'); },
+      foot: ['Team', '', '', n2(sum('ip')), n2(sum('ra')),
+             n2(mine.reduce((a, r) => a + (r.er || 0) * (r.ip || 0), 0) / Math.max(1e-9, sum('ip'))),
+             n2(mine.reduce((a, r) => a + (r.ero || 0) * (r.ip || 0), 0) / Math.max(1e-9, sum('ip'))), n2(sum('rao')), n1(mine.reduce((a, r) => a + (r.pt ? r.aip : 0), 0)), mine.reduce((a, r) => a + (r.pt ? (r.ara || 0) : 0), 0)] });
+  }
+}
+
+// ---- Rankings ----
+function renderRank() {
+  const q = $('rankq').value.toLowerCase(), pitched = $('rpitched').checked;
+  let d = S.days.filter(r => (rankRole === 'all' || String(r.st) === rankRole) && (!pitched || r.pt));
+  if (q) d = d.filter(r => (r.n || '').toLowerCase().includes(q) || (r.t || '').toLowerCase().includes(q));
+  $('ranksum').textContent = `${d.length.toLocaleString()} pitcher-days` + (d.length > 1000 ? ' · showing the top 1,000 for the column you rank by' : '');
+  table($('ranktab'), [
+    { k: 'd', h: 'Date', l: 1, v: r => r.d },
+    { k: 'n', h: 'Pitcher', l: 1, v: r => r.n },
+    { k: 't', h: 'Team', l: 1, v: r => r.t },
+    { k: 'o', h: 'Opp', l: 1, v: r => S.opp[r.g + '_' + r.t] || '' },
+    { k: 'st', h: 'Role', l: 1, v: r => r.st, f: r => r.st ? 'Starter' : 'Relief' },
+    { k: 'rp', h: 'Runs prev. / 9 fcst', v: r => r.rp, f: r => n2(r.rp), tip: 'His runs prevented per 9 innings forecast (higher = better)' },
+    { k: 'er', h: 'ERA equiv.', v: r => r.er == null ? null : -r.er, f: r => n2(r.er), tip: 'The ERA his runs prevented forecast works out to (neutral park); ranked low to high' },
+    { k: 'ero', h: 'ERA vs opp', v: r => r.ero == null ? null : -r.ero, f: r => `<span class="muted">${n2(r.ero)}</span>`, tip: 'ERA equivalent with the opponent lineup strength' },
+    { k: 'erh', h: 'ERA in this park', v: r => r.erh == null ? null : -r.erh, f: r => n2(r.erh), tip: 'ERA equivalent times that ballpark\'s factor (ranked low to high)' },
+    { k: 'ch', h: 'Chance', v: r => r.ch, f: r => pc(r.ch) },
+    ...(rankRole === '1' ? [] : [{ k: 'ipi', h: 'IP if pitches', v: r => r.ipi, f: r => n1(r.ipi), tip: 'Innings if he gets in the game (for starters this is the same as Exp IP)' }]),
+    { k: 'ip', h: 'Exp IP', v: r => r.ip, f: r => n2(r.ip) },
+    { k: 'xp', h: 'Exp runs prevented', v: r => r.xp, f: r => n2(r.xp) },
+    { k: 'aip', h: 'IP', v: r => r.pt ? r.aip : null, f: r => r.pt ? n1(r.aip) : '' },
+    { k: 'ara', h: 'R', v: r => r.pt ? r.ara : null, f: r => r.pt ? (r.ara ?? '') : '' },
+    { k: 'arp', h: 'Runs prevented', v: r => r.pt ? r.arp : null, f: r => r.pt ? n2(r.arp) : '', tip: 'Real runs: an average pitcher\'s runs in his innings (park-adjusted) minus the runs he allowed' },
+  ], d, { sort: 'rp', rank: true, limit: 1000, click: r => { pitcherSel = r.p; show('pitcher'); } });
+}
+
+// ---- Pitcher ----
+function renderPitcher() {
+  $('stats').innerHTML = TK.map(k => `<button class="pill ${k === statSel ? 'on' : ''}" data-s="${k}">${T[k]}</button>`).join(' ');
+  $('stats').querySelectorAll('button').forEach(b => b.onclick = () => { statSel = b.dataset.s; renderPitcher(); });
+  const os = (S.outByPitcher[pitcherSel] || []).slice().sort((a, b) => a.d < b.d ? -1 : 1);
+  if (!pitcherSel || !os.length) {
+    $('ptitle').textContent = pitcherSel ? `${S.names[pitcherSel] || ''}: no outings with forecasts in ${season}` : 'Type a pitcher above';
+    $('psub').textContent = ''; $('chart').innerHTML = ''; $('ptab').innerHTML = ''; $('pnote').textContent = ''; return;
+  }
+  $('pq').value = os[0].n;
+  const starts = os.filter(r => r.r === 'start').length;
+  $('ptitle').textContent = `${os[0].n} · ${season}`;
+  $('psub').textContent = `${os.length} outings (${starts} starts, ${os.length - starts} relief) · team ${os[os.length - 1].t}`;
+  const k = statSel, P = r => r[k + '_pred'], Y = r => r[k + '_y'], L = r => r[k + '_q10'], H = r => r[k + '_q90'];
+  // summary
+  const have = os.filter(r => Y(r) != null && P(r) != null);
+  const ranged = have.filter(r => L(r) != null);
+  const inside = ranged.filter(r => Y(r) >= L(r) && Y(r) <= H(r)).length;
+  const avg = (xs, g) => xs.length ? xs.reduce((a, r) => a + g(r), 0) / xs.length : null;
+  $('pnote').innerHTML = `Average forecast ${f(avg(have, P), k)}, average actual ${f(avg(have, Y), k)}` +
+    (ranged.length ? ` · actual inside his 10th–90th range in ${inside} of ${ranged.length} outings (${Math.round(100 * inside / ranged.length)}%; the aim is 80%)`
+                   : ' · no percentile ranges for this stat yet (run_ranges())') +
+    `. Blue line = forecast, shaded = 10th–90th percentile, dots = what happened (green inside the range, red outside).`;
+  drawChart(have, P, Y, L, H, k);
+  const cols = [
+    { k: 'd', h: 'Date', l: 1, v: r => r.d },
+    { k: 'o', h: 'Opp', l: 1, v: r => r.o, f: r => (r.h ? 'vs ' : '@ ') + r.o },
+    { k: 'r', h: 'Role', l: 1, v: r => r.r, f: r => r.r === 'start' ? 'Start' : 'Relief' },
+  ];
+  for (const t of TK) cols.push({ k: t, h: T[t], v: r => r[t + '_y'], tip: 'forecast [10th–90th] → actual',
+    f: r => { const p = r[t + '_pred'], y = r[t + '_y'], lo = r[t + '_q10'], hi = r[t + '_q90'];
+      if (p == null) return '';
+      const cls = lo == null || y == null ? '' : (y >= lo && y <= hi ? 'in' : 'out');
+      return `<span class="muted">${f(p, t)}${lo != null ? ` [${f(lo, t)}–${f(hi, t)}]` : ''} →</span> <b class="${cls}">${f(y, t)}</b>`; } });
+  table($('ptab'), cols, os, { sort: 'd', dir: 1, click: r => { gameSel = r.g; show('game'); } });
+}
+
+function drawChart(d, P, Y, L, H, k) {
+  if (!d.length) { $('chart').innerHTML = ''; return; }
+  const W = Math.max(640, $('chart').clientWidth || 900), Ht = 260, m = { l: 48, r: 12, t: 12, b: 28 };
+  const vals = d.flatMap(r => [P(r), Y(r), L(r), H(r)]).filter(v => v != null);
+  let lo = Math.min(...vals), hi = Math.max(...vals); if (lo === hi) { lo -= 1; hi += 1; }
+  const pad = (hi - lo) * .06; lo -= pad; hi += pad;
+  const x = i => m.l + (d.length === 1 ? (W - m.l - m.r) / 2 : i * (W - m.l - m.r) / (d.length - 1));
+  const y = v => m.t + (hi - v) / (hi - lo) * (Ht - m.t - m.b);
+  let s = `<svg width="100%" viewBox="0 0 ${W} ${Ht}">`;
+  for (let i = 0; i <= 4; i++) { const v = lo + (hi - lo) * i / 4; s += `<line x1="${m.l}" x2="${W - m.r}" y1="${y(v)}" y2="${y(v)}" stroke="#eef0f4"/><text x="${m.l - 6}" y="${y(v) + 4}" text-anchor="end">${f(v, k)}</text>`; }
+  if (INFO.has_ranges && d.some(r => L(r) != null)) {
+    const up = d.map((r, i) => `${x(i)},${y(H(r) ?? P(r))}`), dn = d.map((r, i) => `${x(i)},${y(L(r) ?? P(r))}`).reverse();
+    s += `<polygon points="${up.concat(dn).join(' ')}" fill="var(--band)"/>`;
+  }
+  s += `<polyline points="${d.map((r, i) => `${x(i)},${y(P(r))}`).join(' ')}" fill="none" stroke="var(--blue)" stroke-width="2"/>`;
+  d.forEach((r, i) => { const inside = L(r) == null || (Y(r) >= L(r) && Y(r) <= H(r));
+    s += `<circle cx="${x(i)}" cy="${y(Y(r))}" r="3.5" fill="${inside ? 'var(--good)' : 'var(--bad)'}"><title>${r.d} ${r.h ? 'vs' : '@'} ${r.o}: forecast ${f(P(r), k)}, actual ${f(Y(r), k)}</title></circle>`; });
+  const step = Math.max(1, Math.ceil(d.length / 8));
+  d.forEach((r, i) => { if (i % step === 0) s += `<text x="${x(i)}" y="${Ht - 8}" text-anchor="middle">${r.d.slice(5)}</text>`; });
+  $('chart').innerHTML = s + '</svg>';
+}
+
+// ---- wiring ----
+function show(v) {
+  view = v;
+  document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.v === v));
+  for (const x of ['day', 'game', 'pitcher', 'rank']) $('v-' + x).hidden = x !== v;
+  render();
+}
+function render() { if (!S) return; if (view === 'day') renderDay(); else if (view === 'game') renderGame(); else if (view === 'rank') renderRank(); else renderPitcher(); }
+document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => show(b.dataset.v));
+$('season').innerHTML = INFO.seasons.map(s => `<option>${s}</option>`).join('');
+$('season').value = season;
+$('season').onchange = e => setSeason(e.target.value);
+$('date').onchange = renderDay;
+$('prev').onclick = () => { const i = S.dates.indexOf($('date').value); if (i > 0) { $('date').value = S.dates[i - 1]; renderDay(); } };
+$('next').onclick = () => { const i = S.dates.indexOf($('date').value); if (i < S.dates.length - 1) { $('date').value = S.dates[i + 1]; renderDay(); } };
+$('dayq').oninput = renderDay;
+$('rankq').oninput = renderRank;
+$('rpitched').onchange = renderRank;
+document.querySelectorAll('[data-k]').forEach(b => { if (b.tagName !== 'BUTTON') return; b.onclick = () => { rankRole = b.dataset.k; document.querySelectorAll('button[data-k]').forEach(x => x.classList.toggle('on', x === b)); renderRank(); }; });
+document.querySelectorAll('[data-r]').forEach(b => b.onclick = () => { roleSel = b.dataset.r; document.querySelectorAll('[data-r]').forEach(x => x.classList.toggle('on', x === b)); renderDay(); });
+$('pq').onchange = () => { const n = $('pq').value.toLowerCase(); const hit = Object.entries(S.names).find(([p, nm]) => nm.toLowerCase() === n) || Object.entries(S.names).find(([p, nm]) => nm.toLowerCase().includes(n)); if (hit) { pitcherSel = +hit[0]; renderPitcher(); } };
+setSeason(season);
+</script>
+</body>
+</html>

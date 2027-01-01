@@ -69,6 +69,7 @@ block_line <- function(df) {
       pitching = sum(pitching_grade * batters_faced, na.rm = TRUE) /
                  sum(batters_faced[!is.na(pitching_grade)], na.rm = TRUE),
       rs_per_bf = sum(runs_saved, na.rm = TRUE) / bf,
+      rp_per9 = 9 * sum(runs_prevented, na.rm = TRUE) / ip,
       era_minus = 100 * 9 * sum(earned_runs, na.rm = TRUE) / sum(innings * lg_era * pf_era, na.rm = TRUE),
       k_pct = sum(strikeouts, na.rm = TRUE) / bf,
       bb_pct = sum(walks, na.rm = TRUE) / bf,
@@ -93,7 +94,7 @@ name_block <- function(df, prefix, keys) {
 # outings that season and add them up by block
 this_season_blocks <- function(o, targets = NULL) {
   slim <- o |> select(pitcher, season, game_date, career_outing, role, batters_faced, innings, pitches,
-                      stuff_grade, pitching_grade, runs_saved, earned_runs, lg_era, pf_era,
+                      stuff_grade, pitching_grade, runs_saved, runs_prevented, earned_runs, lg_era, pf_era,
                       strikeouts, walks, xwoba_allowed, statcast_pa, hits_bip, bip, on_base, runs,
                       home_runs, fly_balls)
   if (is.null(targets)) targets <- o |> select(pitcher, season, game_pk, t_date = game_date, t_order = career_outing)
@@ -167,7 +168,7 @@ targets_for <- function(o) {
       block_line() |>
       transmute(pitcher, game_pk,
                 "{prefix}_outings" := outings, "{prefix}_ip_per_outing" := ip_per_outing,
-                "{prefix}_rs_per_bf" := rs_per_bf, "{prefix}_stuff" := stuff,
+                "{prefix}_rs_per_bf" := rs_per_bf, "{prefix}_rp_per9" := rp_per9, "{prefix}_stuff" := stuff,
                 "{prefix}_pitching" := pitching, "{prefix}_k_pct" := k_pct,
                 "{prefix}_bb_pct" := bb_pct, "{prefix}_era_minus" := era_minus,
                 "{prefix}_bf" := bf, "{prefix}_ip" := ip)
@@ -177,6 +178,7 @@ targets_for <- function(o) {
   o |>
     transmute(pitcher, game_pk,
               y_innings = innings, y_runs_saved = runs_saved, y_rs_per_bf = runs_saved_per_bf,
+              y_runs_prevented = runs_prevented, y_rp_per9 = rp_per9,
               y_stuff = stuff_grade, y_pitching = pitching_grade, y_k_pct = k_pct,
               y_bb_pct = bb_pct, y_era_minus = era_minus,
               w_bf = batters_faced, w_ip = innings) |>
@@ -300,9 +302,9 @@ check_forecast_inputs <- function(pitcher = "Paul Skenes", season_to_show = 2024
 # pitching. Uses only outings on EARLIER dates. Same columns as
 # forecast_inputs.rds, minus the answers.
 #
-# The one input that can't be known for a pitcher who may not pitch is the
-# lineup he'll face, so lineup_xwoba is filled with the opponent's team
-# xwOBA to date.
+# lineup_xwoba (the batters he ended up facing) can't be known ahead, so it's
+# filled with the opponent's team xwOBA to date; the models don't use it as
+# an input anyway (they use opp_xwoba_to_date).
 
 build_day_inputs <- function() {
   o <- readRDS(forecast_file("outings.rds"))

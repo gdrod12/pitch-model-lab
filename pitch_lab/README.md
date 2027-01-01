@@ -207,6 +207,7 @@ R/                         the lab's machinery (you rarely need to open these)
   15_forecast_models.R     next-outing forecasts, percentiles, ceilings, scoreboard
   16_usage.R               every rostered pitcher, every game day; leverage index
   17_usage_models.R        who pitches today, how much, and how many runs
+  18_explorer.R            build_forecast_explorer(): the forecasts by day, game, pitcher
 
 data/                      Statcast season files
 extra_data/                FanGraphs export, and data files the reports write

@@ -36,3 +36,10 @@ xgboost_textbook/xgb_textbook_cache/
 xgboost_textbook/xgb_textbook_cache_explore/
 *_cache/
 *_files/
+
+# the forecast explorer page and its data (Statcast-derived)
+pitch_lab/reports/forecast_explorer.html
+pitch_lab/reports/forecast_explorer_data/
+pitch_lab/reports/tonight_preview_*.txt
+pitch_lab/reports/final_*.txt
+pitch_lab/reports/tonight_rerun_*.txt
