@@ -324,3 +324,61 @@ run value moves only 0.75 per real run.
 - Test (2025-26): starters rp_per9 1.5% (vs opp 1.6%), runs prevented per
   outing 2.1% (2.3%); relievers 0.2%. Misiorowski's 6/12 shutout: 4.69 runs
   prevented (was 6.34 run value).
+
+### Forecast deviations: are moves away from "his usual" real? (Jan 1, 2027)
+Gavin's question: if a pitcher is usually a 3.00 ERA type and gets a 3.50
+forecast one day, does that carry real information? Checked on the 2019-2026
+test-season forecasts (the explorer's outing data), innings-weighted,
+starters and relievers separately.
+- **Gavin's calls:** "his usual" two ways, side by side, both only from what
+  was known that morning: (a) the average of his earlier forecasts this
+  season, (b) his last outing's forecast. Honest only (no whole-season
+  average). All test seasons.
+- **Result (share of a forecast move that showed up in results, 90% range,
+  bootstrap by pitcher-season):** starters 72% (60-84%) vs average, 84%
+  (73-93%) vs last outing; relievers 53% (41-66%) and 59% (45-72%). A
+  3.00-usual starter forecast at 3.50 actually pitched about 0.35 worse.
+  Starters' biggest moves (0.50+) showed up at about 2/3 of their size.
+  Across pitchers the starter forecast is on scale (slope 1.02); relievers
+  0.86.
+- Choices made while building: "usual" is within the same season and the
+  same role (a starter's relief outings don't mix in); the first outing of
+  a season has no usual; slopes are on runs prevented per 9 and turned into
+  ERA with that season's earned share; outings with 0 innings are left out
+  (they weigh nothing).
+- **Not done (would change the model, Gavin's call):** toning down day-to-
+  day swings (usual + about 3/4 of the move for starters).
+
+### Explorer round 2 (Jan 1, 2027)
+Gavin asked for all four: a pitcher chart over time, better filters, "vs
+his usual", and a cleaner look that works on a phone. Only the page template
+and the explorer's comments changed; the data files are the same, so the
+rebuilt page was made from the existing data.
+- **Pitcher chart:** x is the real date (months marked), default stat is
+  ERA equiv. Lines: forecast, his usual (dashed), actual season to date.
+  Dots: each outing's actual. Hover or tap for the outing.
+- **Filters:** Day has role, team, minimum expected innings, only-if-pitched,
+  name search. Rankings has role, date range, team, minimum expected
+  innings, only days he pitched, name search, and a reset button.
+- **vs usual:** a column on Day, Game, Rankings and the Pitcher table (and a
+  "Usual" column there). Green = better than usual; the note under the Day
+  table gives the 72% / 53% from the check above.
+- Choices made while building (for Gavin to approve):
+  - "vs usual" is worked out in the page from the outings (same definition
+    as the check), so R didn't change.
+  - Chart range = forecasts, usual, season-to-date line and the middle 80%
+    of the actual results; anything outside is drawn as an arrow at the
+    edge, so one 27.00-ERA outing doesn't flatten the chart.
+  - The 10th-90th band is left off when a single outing's range is wider
+    than the chart (ERA equiv. for one outing is 0 to ~7); it's still in the
+    table. It shows for Stuff+, innings, K% and the like.
+  - The season-to-date line: for ERA equiv., innings-weighted runs
+    prevented per 9 turned into ERA; for other rate stats (Stuff+, K% ...)
+    innings-weighted; for counts (innings, runs prevented) a plain average
+    per outing.
+  - ERA cells are shaded green/red against that season's league level
+    (strongest at 1.5 runs away).
+  - Sorting: ERA columns and "vs usual" sort low (best) first on the first
+    click. Rankings opens sorted by ERA equiv.
+  - On phones some columns hide (vs opp, in this park, runs prevented ...);
+    tables scroll sideways.

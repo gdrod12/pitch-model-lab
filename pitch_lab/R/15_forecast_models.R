@@ -686,18 +686,24 @@ model_kind <- function(model) {
     TRUE ~ "7 other")
 }
 
-forecast_scoreboard <- function(horizon = c("next", "window"), detail = FALSE) {
+# The scoreboard as a table (horizon, model, target, role, skill, kind); NULL if nothing's run
+forecast_board <- function() {
   files <- list.files(forecast_file("models"), pattern = "\\.rds$", full.names = TRUE)
   files <- files[!grepl("ranges|quantile|settings", files)]
   scores <- bind_rows(map(files, function(f) readRDS(f)$scores))
-  if (nrow(scores) == 0) { message("Nothing run yet."); return(invisible(NULL)) }
+  if (nrow(scores) == 0) return(NULL)
   if (!"horizon" %in% names(scores)) scores$horizon <- "next"
   scores <- mutate(scores, horizon = coalesce(horizon, "next"))
   pooled <- scores |>
     summarise(mse = sum(n * rmse^2) / sum(n), n = sum(n), .by = c(horizon, model, target, role))
   base <- pooled |> filter(model == "baseline_league_average") |> select(horizon, target, role, base = mse)
-  board <- pooled |> left_join(base, by = c("horizon", "target", "role")) |>
+  pooled |> left_join(base, by = c("horizon", "target", "role")) |>
     mutate(skill = 1 - mse / base, kind = model_kind(model))
+}
+
+forecast_scoreboard <- function(horizon = c("next", "window"), detail = FALSE) {
+  board <- forecast_board()
+  if (is.null(board)) { message("Nothing run yet."); return(invisible(NULL)) }
   target_order <- c("innings", "rp_per9", "runs_prevented", "rs_per_bf", "runs_saved", "stuff", "pitching",
                     "k_pct", "bb_pct", "era_minus")
   for (h in intersect(horizon, unique(board$horizon))) for (r in c("start", "relief")) {

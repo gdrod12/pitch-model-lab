@@ -287,6 +287,44 @@ usage_scoreboard <- function() {
   invisible(p)
 }
 
+# The usage scoreboard's numbers as tables (for the explorer's Scoreboard tab)
+usage_board <- function() {
+  p <- readRDS(forecast_file(file.path("usage", "predictions.rds")))
+  skill <- function(y, pred, base) 1 - sum((y - pred)^2) / sum((y - base)^2)
+  r <- p |> filter(is_starter == 0)
+  pitch_today <- tibble(
+    model = c("League rate (everyone the same)", "His appearance rate so far", "Usage model"),
+    skill = c(0, skill(r$pitched, r$base_p_rate, r$base_p_league), skill(r$pitched, r$p_pitch, r$base_p_league)))
+  calibration <- r |>
+    mutate(bucket = cut(p_pitch, c(0, .05, .1, .2, .3, .4, .5, .6, .7, .8, 1), include.lowest = TRUE)) |>
+    summarise(days = n(), predicted = mean(p_pitch), actual = mean(pitched), .by = bucket) |>
+    arrange(bucket) |> mutate(bucket = as.character(bucket))
+  amounts <- map_dfr(c(1, 0), function(st) {
+    q <- p |> filter(is_starter == st)
+    rows <- tibble(
+      role = if (st == 1) "start" else "relief",
+      target = c("Innings", "Innings", "Runs prevented", "Runs prevented", "Statcast run value"),
+      model = c("Usage model", "Usage model, scaled to bullpen", "Usage model", "Usage model, vs opp", "Usage model"),
+      skill = c(skill(q$innings, q$exp_ip, q$lg_ip), skill(q$innings, q$exp_ip_scaled, q$lg_ip),
+                skill(q$runs_prevented, q$exp_runs_prevented, q$lg_rp_day),
+                skill(q$runs_prevented, q$exp_runs_prevented_opp, q$lg_rp_day),
+                skill(q$runs_saved, q$exp_runs_saved, q$lg_rs_day)))
+    if (st == 1) {
+      both <- q |> filter(!is.na(ip_forecast_outing_model))
+      rows <- bind_rows(rows |> filter(model != "Usage model, scaled to bullpen"),
+                        tibble(role = "start", target = "Innings", model = "Full outing model (same starts)",
+                               skill = skill(both$innings, both$ip_forecast_outing_model, both$lg_ip)))
+    }
+    rows
+  })
+  team <- p |> filter(is_starter == 0) |>
+    summarise(actual = sum(innings), raw = sum(exp_ip), scaled = sum(exp_ip_scaled), .by = c(game_pk, team_id)) |>
+    summarise(skill_raw = 1 - sum((actual - raw)^2) / sum((actual - mean(actual))^2),
+              skill_scaled = 1 - sum((actual - scaled)^2) / sum((actual - mean(actual))^2))
+  list(pitch_today = pitch_today, calibration = calibration, amounts = amounts, team = team,
+       seasons = sort(unique(p$season)))
+}
+
 # One team's day: every pitcher, his chance of pitching, expected innings and runs saved
 usage_today <- function(team_code, day) {
   p <- readRDS(forecast_file(file.path("usage", "predictions.rds")))

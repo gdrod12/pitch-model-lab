@@ -6,15 +6,25 @@
 #
 #   Day      pick a date: every game that day with each team's projected
 #            runs allowed and innings next to what happened, and every
-#            rostered pitcher across the league, sortable
+#            rostered pitcher across the league, sortable, with filters
+#            (role, team, minimum expected innings, only if he pitched)
 #   Game     click a game: both teams' pitchers, each with his chance to
 #            pitch, expected innings and runs allowed, and what happened;
 #            team totals at the bottom
 #   Rankings every pitcher-day of the season in one list (a pitcher shows up
-#            once per day he was on a roster), ranked by any column
-#   Pitcher  search a pitcher: every outing's next-outing forecast with its
-#            10th-90th percentile range against what happened, as a chart
-#            and a table, for each stat
+#            once per day he was on a roster), ranked by any column, with
+#            filters (role, date range, team, minimum expected innings)
+#   Pitcher  search a pitcher: every outing's next-outing forecast against
+#            what happened, as a chart over the season and a table, for each
+#            stat. The chart also shows "his usual" and his actual season to
+#            date; the 10th-90th band is drawn when it fits the chart
+#
+# "vs usual" (Day, Game, Rankings, Pitcher): the ERA-equivalent forecast
+# minus the average of his earlier ERA-equivalent forecasts that season in
+# the same role, so only what was known that morning. Worked out in the
+# page itself from the outings, so it needs nothing new from R. The Jan 1
+# 2027 check (2019-2026 test seasons) found about 72% of that gap showed up
+# in results for starters and about 53% for relievers; the page says so.
 #
 # Runs are REAL runs (Dec 31): runs prevented = what an average pitcher
 # would allow in his innings (league runs per 9, times the park) minus the
@@ -164,10 +174,28 @@ build_forecast_explorer <- function(file = file.path(lab$reports_folder, "foreca
                file.path(data_folder, paste0(s, ".js")), useBytes = TRUE)
   }
 
+  # ---- the scoreboards, for the Scoreboard tab ----
+  board <- forecast_board()
+  scoreboard <- if (is.null(board)) NULL else board |>
+    filter(!is.na(skill)) |>
+    transmute(horizon, role, kind, model, target, skill = round(skill, 4))
+  q_file2 <- results_file("quantiles")
+  percentiles <- if (file.exists(q_file2)) {
+    d <- readRDS(q_file2)
+    list(shares = d |> summarise(share = round(sum(share_below * n) / sum(n), 3), .by = c(role, target, prob)),
+         ranges = d |> distinct(role, target, season, coverage_80, coverage_98, n) |>
+           summarise(range_80 = round(sum(coverage_80 * n) / sum(n), 3),
+                     range_98 = round(sum(coverage_98 * n) / sum(n), 3), .by = c(role, target)))
+  } else NULL
+  usage_sb <- tryCatch(usage_board(), error = function(e) NULL)
+  test_seasons <- sort(unique(readRDS(xgb_file)$scores$season))
+
   template <- readLines(file.path("R", "templates", "forecast_explorer.html"), warn = FALSE, encoding = "UTF-8")
   info <- list(seasons = seasons, data_folder = basename(data_folder), targets = as.list(explorer_targets),
                built = format(Sys.time(), "%B %d, %Y"),
-               has_ranges = !is.null(quant))
+               has_ranges = !is.null(quant),
+               scoreboard = scoreboard, percentiles = percentiles, usage = usage_sb,
+               test_seasons = test_seasons)
   html <- sub("/*INFO*/null", jsonlite::toJSON(info, auto_unbox = TRUE), paste(template, collapse = "\n"),
               fixed = TRUE)
   writeLines(html, file, useBytes = TRUE)
